@@ -713,14 +713,14 @@ try {
  const cfg=JSON.parse(document.getElementById('raaya-firebase-config').textContent);
  const {initializeApp,getApps}=await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js');
  const app=getApps().find(a=>a.name==='[DEFAULT]')||initializeApp(cfg);
- const [{getAuth,signInWithEmailAndPassword,signInAnonymously,signOut,onAuthStateChanged,RecaptchaVerifier,linkWithPhoneNumber,signInWithPhoneNumber},{getDatabase,ref,set,get,onValue,update,runTransaction}]=await Promise.all([
+ const [{getAuth,signInWithEmailAndPassword,signInAnonymously,signOut,onAuthStateChanged},{getDatabase,ref,set,get,onValue,update,runTransaction}]=await Promise.all([
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js')]);
  const auth=getAuth(app),db=getDatabase(app);
  const current=()=>auth.currentUser;
  // Separate authenticated employee-hours inbox, visible to the two Firebase admins.
  window.raayaSubmitEmployeeHours=async ({date,h,employee})=>{
-  const u=current();if(!u||isFirebaseAdmin(u)||u.isAnonymous)throw Error('يلزم توثيق حساب الموظف برقم الهاتف أولاً');
+  const u=current();if(!u||isFirebaseAdmin(u)||u.isAnonymous)throw Error('يلزم دخول الموظف برقم الهاتف وكلمة المرور أولاً');
   const approved=await get(ref(db,'raayaShared/jobs/'+u.uid));if(!Object.values(approved.val()||{}).some(r=>r?.status==='مقبول'&&r.ownerUid===u.uid))throw Error('يلزم قبول طلب توظيف مرتبط بهذا الحساب أولاً');
   if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(h)||h<=0||h>24)throw Error('بيانات الساعات غير صحيحة');
   const id='h_'+Date.now()+'_'+Math.random().toString(36).slice(2,10);
@@ -808,44 +808,50 @@ try {
  const sharedKeys=['requests','jobs'];
  const RAAYA_ADMIN_UIDS=new Set(['FZbVofv8lFWtjSXPDsIRngYmK8H3','I2m6vtkc0VX3xs3OWhbZ4vMg7SE3']);
  const isFirebaseAdmin=u=>!!u&&!u.isAnonymous&&RAAYA_ADMIN_UIDS.has(u.uid);
- // Explicit employee phone authentication. No passwords or SMS codes are stored in the app.
+ // Employee password login: Firebase password provider, internal non-deliverable alias, existing UID.
  const phoneStaff=document.getElementById('staff');
  const phonePanel=document.createElement('div');phonePanel.className='pill';phonePanel.hidden=true;
- const phoneButton=document.createElement('button');phoneButton.type='button';phoneButton.textContent='توثيق حساب الموظف / الدخول من جهاز آخر';phoneButton.setAttribute('aria-expanded','false');
- const phoneTitle=document.createElement('p');phoneTitle.textContent='أدخل رقم هاتفك الدولي الذي قدمت به طلب التوظيف. التوثيق يحفظ هوية الحساب بين الأجهزة.';
- const phoneInput=document.createElement('input');phoneInput.type='tel';phoneInput.autocomplete='tel';phoneInput.placeholder='+970…';phoneInput.dir='ltr';phoneInput.setAttribute('aria-label','رقم الهاتف الدولي');
- const sendSms=document.createElement('button');sendSms.type='button';sendSms.textContent='إرسال رمز التحقق';
- const smsInput=document.createElement('input');smsInput.type='text';smsInput.inputMode='numeric';smsInput.autocomplete='one-time-code';smsInput.placeholder='رمز SMS';smsInput.hidden=true;smsInput.setAttribute('aria-label','رمز SMS');
- const confirmSms=document.createElement('button');confirmSms.type='button';confirmSms.textContent='تأكيد الرمز';confirmSms.hidden=true;
- const captcha=document.createElement('div');const phoneNotice=document.createElement('p');phoneNotice.setAttribute('role','status');
- phonePanel.append(phoneTitle,phoneInput,sendSms,smsInput,confirmSms,captcha,phoneNotice);phoneStaff.querySelector('#staffName').after(phoneButton,phonePanel);
- phoneButton.onclick=()=>{phonePanel.hidden=!phonePanel.hidden;phoneButton.setAttribute('aria-expanded',String(!phonePanel.hidden));};
- let verifier=null,confirmation=null,phoneAttempt=0;
- const normalizedPhone=x=>String(x||'').replace(/[^0-9]/g,'').replace(/^(?:00)?(?:970|972)/,'').replace(/^0/,'');
- const approvedJobs=async u=>Object.values((await get(ref(db,'raayaShared/jobs/'+u.uid))).val()||{}).filter(r=>r?.ownerUid===u.uid&&r.status==='مقبول');
- const resetSms=()=>{phoneAttempt++;confirmation=null;smsInput.value='';smsInput.hidden=true;confirmSms.hidden=true;try{verifier?.clear()}catch{}verifier=null;captcha.replaceChildren();};
- sendSms.onclick=async()=>{
-  const n=phoneInput.value.replace(/[\s()-]/g,'');if(!/^\+[1-9]\d{7,14}$/.test(n)){phoneNotice.textContent='اكتب الرقم الدولي كاملاً مع +';return;}
-  if(isFirebaseAdmin(current())){phoneNotice.textContent='اخرج من حساب الإدارة أولاً';return;}
-  resetSms();const attempt=phoneAttempt;sendSms.disabled=true;phoneNotice.textContent='جاري تجهيز التحقق…';
-  try{
-   const u=current();if(u&&!u.isAnonymous){phoneNotice.textContent='أنت مسجل بحساب موثق. اخرج منه قبل تبديل الحساب.';return;}
-   const jobs=u?await approvedJobs(u):[];
-   const canLink=!!u&&jobs.some(r=>normalizedPhone(r.phone)===normalizedPhone(n));
-   if(attempt!==phoneAttempt||current()?.uid!==u?.uid)return;
-   verifier=new RecaptchaVerifier(auth,captcha,{size:'normal'});await verifier.render();
-   const result=canLink?await linkWithPhoneNumber(u,n,verifier):await signInWithPhoneNumber(auth,n,verifier);
-   if(attempt!==phoneAttempt)return;confirmation=result;smsInput.hidden=false;confirmSms.hidden=false;phoneNotice.textContent='أدخل رمز التحقق المرسل إلى هاتفك.';
-  }catch(e){phoneNotice.textContent='تعذر إرسال الرمز. تحقق من تفعيل تسجيل الدخول بالهاتف في Firebase وإعدادات النطاق والرسائل. ('+(e.code||'error')+')';resetSms();}finally{sendSms.disabled=false;}
+ const phoneButton=document.createElement('button');phoneButton.type='button';phoneButton.textContent='دخول الموظف برقم الهاتف وكلمة المرور';phoneButton.setAttribute('aria-expanded','false');
+ const phoneTitle=document.createElement('p');phoneTitle.textContent='أدخل رقم الهاتف المسجل في طلب التوظيف وكلمة المرور الخاصة بحسابك التي تصدرها الإدارة. لا تحتاج إلى بريد إلكتروني أو SMS.';
+ const phoneInput=document.createElement('input');phoneInput.type='tel';phoneInput.autocomplete='tel';phoneInput.placeholder='رقم الهاتف';phoneInput.dir='ltr';phoneInput.setAttribute('aria-label','رقم الهاتف');
+ const passInput=document.createElement('input');passInput.type='password';passInput.autocomplete='current-password';passInput.placeholder='كلمة المرور';passInput.setAttribute('aria-label','كلمة المرور');
+ const loginEmployee=document.createElement('button');loginEmployee.type='button';loginEmployee.textContent='تسجيل الدخول';
+ const phoneNotice=document.createElement('p');phoneNotice.setAttribute('role','status');
+ phonePanel.append(phoneTitle,phoneInput,passInput,loginEmployee,phoneNotice);phoneStaff.querySelector('#staffName').after(phoneButton,phonePanel);
+ phoneButton.onclick=()=>{phonePanel.hidden=!phonePanel.hidden;phoneButton.setAttribute('aria-expanded',String(!phonePanel.hidden));if(!phonePanel.hidden&&!phoneInput.value)phoneInput.value=document.getElementById('loginPhone')?.value||'';};
+ const normalizedPhone=value=>{const s=String(value||'').trim().replace(/[\s()+-]/g,'').replace(/^(?:00)?(?:970|972)/,'').replace(/^0/,'');return /^5\d{8}$/.test(s)?s:null;};
+ const employeeAlias=async n=>{const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(n));return 'employee-'+Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('').slice(0,40)+'@login.raaya.invalid';};
+ const approvedJobs=async u=>Object.values((await get(ref(db,'raayaShared/jobs/'+u.uid))).val()||{}).filter(r=>r?.ownerUid===u.uid&&['مقبول','مقبولة','accepted'].includes(String(r.status||'').trim()));
+ loginEmployee.onclick=async()=>{
+   const n=normalizedPhone(phoneInput.value),password=passInput.value;
+   if(!n||!password){phoneNotice.textContent='أدخل رقم الهاتف وكلمة المرور.';return;}
+   if(isFirebaseAdmin(current())){phoneNotice.textContent='اخرج من حساب الإدارة أولاً.';return;}
+   loginEmployee.disabled=true;phoneNotice.textContent='جاري تسجيل الدخول…';let signedIn=null;
+   try{
+     const result=await signInWithEmailAndPassword(auth,await employeeAlias(n),password);signedIn=result.user;
+     const jobs=await approvedJobs(signedIn);
+     const match=jobs.filter(r=>normalizedPhone(r.phone||r.phoneNumber||r.mobile)===n).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))[0];
+     if(!match){await signOut(auth);phoneNotice.textContent='لا يوجد طلب توظيف مقبول لهذا الحساب. راجع الإدارة.';return;}
+     if(current()?.uid!==signedIn.uid)return;
+     person=String(match.name||'');role='staff';document.getElementById('staffName').textContent=person;document.getElementById('loginName').value=person;document.getElementById('loginPhone').value=phoneInput.value;window.show('staff');
+     phoneNotice.textContent='تم تسجيل الدخول بالحساب المعتمد. افتح زياراتك المسندة.';
+     beginEmployeeAssignments(signedIn);refreshStaffHours(signedIn);
+   }catch(e){if(signedIn&&current()?.uid===signedIn.uid){try{await signOut(auth)}catch{}}phoneNotice.textContent=e.code==='auth/operation-not-allowed'?'طريقة كلمة المرور غير مفعلة في Firebase. راجع الإدارة.':e.code==='auth/too-many-requests'?'محاولات كثيرة. حاول لاحقاً.':'تعذر الدخول. تأكد من الرقم وكلمة المرور أو راجع الإدارة.';}
+   finally{passInput.value='';loginEmployee.disabled=false;}
  };
- confirmSms.onclick=async()=>{
-  if(!confirmation||!/^\d{6}$/.test(smsInput.value.trim())){phoneNotice.textContent='أدخل رمز التحقق المكون من 6 أرقام';return;}
-  confirmSms.disabled=true;try{
-   const result=await confirmation.confirm(smsInput.value.trim());const u=result.user;
-   resetSms();const jobs=await approvedJobs(u);if(current()?.uid!==u.uid)return;
-   phoneNotice.textContent=jobs.length?'تم توثيق الحساب وربطه بطلب التوظيف المقبول. افتح زياراتك الآن.':'تم توثيق الهاتف، لكن لا يوجد طلب توظيف مقبول مرتبط بهذا المعرّف. يلزم مراجعة الإدارة لإعادة ربط التعيينات بعد التحقق من الهوية.';
-   if(jobs.length){const latest=jobs.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))[0];person=String(latest.name||person);const label=document.getElementById('staffName');if(label)label.textContent=person;}
-  }catch(e){phoneNotice.textContent='تعذر تأكيد الرمز: '+(e.code||'تحقق من الرمز');}finally{confirmSms.disabled=false;}
+ const credentialButton=r=>{
+   const b=document.createElement('button');b.type='button';b.textContent='إصدار / إعادة تعيين كلمة مرور الموظف';
+   b.onclick=async()=>{
+     const u=current();if(!isFirebaseAdmin(u))return;
+     if(!confirm('هل تحققت من هوية الموظف؟ إصدار كلمة مرور جديدة يلغي كلمة المرور السابقة. سلّمها للموظف شخصياً وبطريقة خاصة.'))return;
+     b.disabled=true;
+     try{
+       const response=await fetch('/.netlify/functions/employee-login',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+await u.getIdToken()},body:JSON.stringify({uid:r.ownerUid,jobId:String(r.sourceId)})});
+       const data=await response.json();
+       if(!response.ok||!data.success||!data.password){const messages={duplicate_phone:'رقم الهاتف مرتبط بأكثر من حساب. راجع الطلبات دون حذفها.',missing_account:'حساب Firebase الأصلي غير موجود. يلزم مراجعة الربط.',existing_provider:'الحساب لديه طريقة دخول أخرى. لم يتم تغييرها.',invalid_phone:'رقم الهاتف المسجل غير صالح.',not_approved:'طلب التوظيف غير مقبول.',disabled_account:'الحساب معطل.',configuration:'إعدادات الخادم غير مكتملة.'};throw Error(messages[data.error]||'تعذر إصدار كلمة المرور. تحقق من نشر الوظيفة وصلاحية الإدارة.');}
+       if(current()?.uid===u.uid)window.prompt('كلمة مرور الموظف الجديدة (انسخها وسلمها له وحده؛ لن تُحفظ في التطبيق):',data.password);
+     }catch(e){alert(e.message||'تعذر إصدار كلمة المرور.');}finally{b.disabled=false;}
+   };return b;
  };
 
  const sharedCache=new Map();let jobsLoadState='loading';
@@ -1115,11 +1121,11 @@ try {
      if(!accepted){accepted=document.createElement('div');accepted.id='raayaSharedAcceptedWorkers';workersSlot.append(accepted);}
      const title=document.createElement('h3');title.textContent='طلبات التوظيف المقبولة';accepted.replaceChildren(title);
      const unique=new Map();for(const r of rows){if(r.status==='مقبول'&&r.ownerUid)unique.set(r.ownerUid,r);}
-     for(const r of unique.values()){const card=document.createElement('div');card.className='pill';const name=document.createElement('b');name.textContent=r.name||'بدون اسم';const details=document.createElement('p');details.textContent=[r.city,r.phone,'مقبول'].filter(Boolean).join(' — ');card.append(name,details);accepted.append(card);}
+     for(const r of unique.values()){const card=document.createElement('div');card.className='pill';const name=document.createElement('b');name.textContent=r.name||'بدون اسم';const details=document.createElement('p');details.textContent=[r.city,r.phone,'مقبول'].filter(Boolean).join(' — ');card.append(name,details,credentialButton(r));accepted.append(card);}
      if(!unique.size){const empty=document.createElement('p');empty.textContent='لا توجد طلبات توظيف مقبولة.';accepted.append(empty);}
    }
    for(const r of rows){const card=document.createElement('div');card.className='pill';card.dataset.sharedStatus=r.status||'قيد المراجعة';const info=document.createElement('p');info.textContent=[r.name,r.city,r.phone,r.status].filter(Boolean).join(' — ');card.append(info);
-     if(!r.status||r.status==='قيد المراجعة')for(const [label,next] of [['قبول طلب التوظيف','مقبول'],['رفض الطلب','مرفوض']]){const b=document.createElement('button');b.type='button';b.textContent=label;if(next==='مرفوض')b.className='raaya-reject';b.onclick=async()=>{if(!isFirebaseAdmin(current()))return;b.disabled=true;try{const result=await runTransaction(ref(db,'raayaShared/jobs/'+r.ownerUid+'/'+r.sourceId),old=>old&&(!old.status||old.status==='قيد المراجعة')?{...old,status:next,adminUpdatedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)alert('لم يتم تعديل الطلب');}catch(e){alert('تعذر حفظ القرار: '+(e.code||e.message))}finally{b.disabled=false}};card.append(b)}panel.append(card);
+     if(!r.status||r.status==='قيد المراجعة')for(const [label,next] of [['قبول طلب التوظيف','مقبول'],['رفض الطلب','مرفوض']]){const b=document.createElement('button');b.type='button';b.textContent=label;if(next==='مرفوض')b.className='raaya-reject';b.onclick=async()=>{if(!isFirebaseAdmin(current()))return;b.disabled=true;try{const result=await runTransaction(ref(db,'raayaShared/jobs/'+r.ownerUid+'/'+r.sourceId),old=>old&&(!old.status||old.status==='قيد المراجعة')?{...old,status:next,adminUpdatedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)alert('لم يتم تعديل الطلب');}catch(e){alert('تعذر حفظ القرار: '+(e.code||e.message))}finally{b.disabled=false}};card.append(b)}if(['مقبول','مقبولة','accepted'].includes(String(r.status||'').trim()))card.append(credentialButton(r));panel.append(card);
    }
  }
  function renderSharedPayments(){const anchor=document.getElementById('raayaPayments');if(!anchor)return;let panel=document.getElementById('raayaSharedPaymentsFeed');if(!panel){panel=document.createElement('div');panel.id='raayaSharedPaymentsFeed';anchor.after(panel);}panel.replaceChildren();for(const r of sharedCache.get('requests')||[]){if(!(Number(r.amount)>0)||['مرفوض','مرفوض من الإدارة'].includes(r.status))continue;const card=document.createElement('div');card.className='pill';card.textContent=[r.name,'المبلغ: '+r.amount+' شيكل',r.payment||'لم يتم الدفع',r.status].filter(Boolean).join(' — ');panel.append(card);}}
@@ -2676,7 +2682,7 @@ window.raayaOpenSecureBank=async function(button){
     const staff=document.getElementById('staff');
     if(!staff||staff.classList.contains('hide'))return;
     if(!user||admins.has(user.uid))throw Error('يلزم تسجيل دخول الموظف إلى Firebase أولاً.');
-    if(user.isAnonymous)throw Error('وثّق حساب الموظف برقم الهاتف من الزر أعلى الصفحة أولاً.');
+    if(user.isAnonymous)throw Error('سجّل دخول الموظف برقم الهاتف وكلمة المرور من الزر أعلى الصفحة أولاً.');
     if(currentUid!==user.uid){currentUid=user.uid;{const previous=document.getElementById('raayaSecureBankPanel');previous?.raayaStopBankListener?.();previous?.remove();}}
     if(!document.getElementById('raayaSecureBankPanel'))render();
     const panel=document.getElementById('raayaSecureBankPanel');
