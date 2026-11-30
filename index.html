@@ -96,7 +96,7 @@ body:has(#login:not(.hide)) #raayaSamarCredit {display:none}
 <script type="module" id="raaya-complaints-module">
 (async()=>{
  const cfg=JSON.parse(document.getElementById('raaya-firebase-config').textContent);
- const [{initializeApp,getApps},{getAuth,onAuthStateChanged},{getDatabase,ref,push,set,update,onValue}]=await Promise.all([
+ const [{initializeApp,getApps},{getAuth,onAuthStateChanged},{getDatabase,ref,push,set,update,onValue,get,serverTimestamp}]=await Promise.all([
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js')]);
@@ -109,14 +109,20 @@ body:has(#login:not(.hide)) #raayaSamarCredit {display:none}
  const adminBtn=document.getElementById('raayaComplaintAdminButton');
  const mine=document.getElementById('raayaComplaintMine'),inbox=document.getElementById('raayaComplaintInbox');
  const cm=document.getElementById('raayaComplaintClientMsg'),am=document.getElementById('raayaComplaintAdminMsg');
- let unsub=()=>{},current=null;
+ let unsub=()=>{},current=null,generation=0;
+ const notices=new Map(),pending=new Set(),nameLookups=new Map();
+ const cleanName=v=>typeof v==='string'?v.trim().slice(0,120):'';
+ const formatDate=v=>{if(typeof v!=='number'||!Number.isFinite(v)||v<=0)return 'غير مسجل';const d=new Date(v);return Number.isNaN(d.getTime())?'غير مسجل':d.toLocaleString('ar-PS',{timeZone:'Asia/Hebron',dateStyle:'medium',timeStyle:'short'});};
+ function resolveName(uid){if(!nameLookups.has(uid)){nameLookups.set(uid,get(ref(db,'raayaShared/requests/'+uid)).then(snap=>{const names=new Set(Object.values(snap.val()||{}).filter(v=>v&&(!v.ownerUid||v.ownerUid===uid)).map(v=>cleanName(v.name||v.clientName||v.client)).filter(Boolean));return names.size===1?[...names][0]:'';}).catch(()=>''));}return nameLookups.get(uid);}
+ function showNotice(key,value,gen){if(gen!==generation)return;notices.set(key,value);am.textContent=value;for(const node of inbox.querySelectorAll('[data-complaint-notice]'))if(node.dataset.complaintNotice===key)node.textContent=value;}
+
  const statuses=['قيد المراجعة','قيد المعالجة','مغلقة'];
  function drawClient(data){
   mine.replaceChildren();const entries=Object.entries(data||{}).sort((a,b)=>(b[1]?.createdAt||0)-(a[1]?.createdAt||0));
   if(!entries.length)mine.appendChild(create('p','لا توجد شكاوى'));
   for(const [id,v] of entries){if(!v||typeof v!=='object')continue;
    const box=create('div');box.className='card';
-   box.append(create('h3',v.subject||'شكوى'),create('p',v.details||''),create('p','الحالة: '+(v.status||'قيد المراجعة')),create('p','رد الإدارة: '+(v.reply||'لم يصل رد بعد')));
+   box.append(create('h3',v.subject||'شكوى'),create('p','تاريخ الشكوى: '+formatDate(v.createdAt)),create('p',v.details||''),create('p','الحالة: '+(v.status||'قيد المراجعة')),create('p','رد الإدارة: '+(v.reply||'لم يصل رد بعد')));
    mine.appendChild(box);
   }
  }
@@ -125,27 +131,32 @@ body:has(#login:not(.hide)) #raayaSamarCredit {display:none}
   if(!entries.length)inbox.appendChild(create('p','لا توجد شكاوى'));
   for(const {uid,id,v} of entries){if(!v||typeof v!=='object')continue;
    const box=create('div');box.className='card';
-   box.append(create('h3',v.subject||'شكوى'),create('p','معرّف العميل: '+uid),create('p',v.details||''));
+   const gen=generation,key=uid+'/'+id;
+   const declared=cleanName(v.clientName),nameLine=create('p',declared?'العميل (الاسم المسجل): '+declared:'العميل: جارٍ البحث عن الاسم…');
+   if(!declared)resolveName(uid).then(name=>{if(gen===generation&&nameLine.isConnected)nameLine.textContent=name?'العميل (من طلبات الرعاية): '+name:'اسم العميل غير متوفر — معرّف الحساب: '+uid;});
+   box.append(create('h3',v.subject||'شكوى'),nameLine,create('p','تاريخ الشكوى: '+formatDate(v.createdAt)),create('p',v.details||''));
+   if(v.updatedAt)box.append(create('p','آخر تحديث: '+formatDate(v.updatedAt)));
    const status=create('select');status.setAttribute('aria-label','حالة الشكوى');
    for(const x of statuses){const o=create('option',x);o.value=x;status.appendChild(o)}status.value=statuses.includes(v.status)?v.status:statuses[0];
    const reply=create('textarea');reply.value=v.reply||'';reply.maxLength=2000;reply.placeholder='رد الإدارة';reply.setAttribute('aria-label','رد الإدارة');
-   const save=create('button','حفظ الرد والحالة');save.type='button';
-   save.onclick=async()=>{if(!current||!admins.has(current.uid))return;save.disabled=true;
-    try{await update(ref(db,'raayaComplaints/'+uid+'/'+id),{status:status.value,reply:reply.value.trim(),updatedAt:Date.now(),updatedBy:current.uid});am.textContent='تم حفظ الرد والحالة'}
-    catch{am.textContent='تعذر الحفظ؛ تحقق من صلاحيات Firebase'}finally{save.disabled=false}
+   const save=create('button','حفظ الرد والحالة');save.type='button';save.disabled=pending.has(key);const note=create('p',notices.get(key)||'');note.dataset.complaintNotice=key;note.setAttribute('role','status');
+   save.onclick=async()=>{if(gen!==generation||!current||auth.currentUser?.uid!==current.uid||!admins.has(current.uid)||pending.has(key))return;pending.add(key);save.disabled=true;showNotice(key,'جارٍ حفظ الرد والحالة…',gen);
+    try{await window.raayaAuditAtomic(db,auth,current.uid,Object.fromEntries(Object.entries({status:status.value,reply:reply.value.trim(),updatedAt:serverTimestamp(),updatedBy:current.uid}).map(([k,v])=>['raayaComplaints/'+uid+'/'+id+'/'+k,v])),'complaint_reviewed',uid+'/'+id);showNotice(key,'تم حفظ الرد والحالة في Firebase',gen)}
+    catch{showNotice(key,'تعذر الحفظ؛ تحقق من الاتصال وصلاحيات Firebase',gen)}finally{if(gen===generation){pending.delete(key);save.disabled=false;for(const node of inbox.querySelectorAll('[data-complaint-save]'))if(node.dataset.complaintSave===key)node.disabled=false;}}
    };
-   box.append(status,reply,save);inbox.appendChild(box);
+   save.dataset.complaintSave=key;box.append(status,reply,save,note);inbox.appendChild(box);
   }
  }
  document.getElementById('raayaComplaintForm').addEventListener('submit',async e=>{
-  e.preventDefault();if(!current||admins.has(current.uid)){cm.textContent='سجل الدخول بحساب العميل أولاً';return}
+  e.preventDefault();if(!current||auth.currentUser?.uid!==current.uid||admins.has(current.uid)){cm.textContent='سجل الدخول بحساب العميل أولاً';return}
   const form=e.currentTarget,subject=form.elements.subject.value.trim(),details=form.elements.details.value.trim();
   if(!subject||!details)return;const button=form.querySelector('button[type=submit]');button.disabled=true;
-  try{await set(push(ref(db,'raayaComplaints/'+current.uid)),{subject,details,status:'قيد المراجعة',reply:'',createdAt:Date.now(),clientUid:current.uid});form.reset();cm.textContent='تم إرسال الشكوى'}
-  catch{cm.textContent='فشل الإرسال؛ تحقق من اتصالك وصلاحيات Firebase'}finally{button.disabled=false}
+  const gen=generation,uid=current.uid,clientName=cleanName(typeof person==='string'?person:'')||cleanName(current.displayName);
+  try{await set(push(ref(db,'raayaComplaints/'+uid)),{subject,details,status:'قيد المراجعة',reply:'',createdAt:serverTimestamp(),clientUid:uid,...(clientName?{clientName}:{})});if(gen===generation){form.reset();cm.textContent='تم إرسال الشكوى'}}
+  catch{if(gen===generation)cm.textContent='فشل الإرسال؛ تحقق من اتصالك وصلاحيات Firebase'}finally{button.disabled=false}
  });
  onAuthStateChanged(auth,user=>{
-  unsub();unsub=()=>{};current=user;mine.replaceChildren();inbox.replaceChildren();
+  unsub();unsub=()=>{};generation++;notices.clear();pending.clear();nameLookups.clear();current=user;mine.replaceChildren();inbox.replaceChildren();cm.textContent='';am.textContent='';
   if(!user){cm.textContent='يجب تسجيل الدخول لإرسال شكوى';return}
   if(admins.has(user.uid)){unsub=onValue(ref(db,'raayaComplaints'),snap=>drawAdmin(snap.val()),()=>am.textContent='تعذر تحميل الشكاوى؛ تحقق من صلاحيات Firebase')}
   else{unsub=onValue(ref(db,'raayaComplaints/'+user.uid),snap=>drawClient(snap.val()),()=>cm.textContent='تعذر تحميل الشكاوى؛ تحقق من صلاحيات Firebase')}
@@ -449,7 +460,7 @@ window.raayaRate=function(id){let a=requests(),r=a.find(x=>String(x.id)===String
 function visitStaff(){let el=document.getElementById('raayaLocalVisitRows');if(!el)return;el.innerHTML=(typeof requests==='function'?requests():get('requests')).filter(currentRequest).filter((r,i,a)=>a.findIndex(x=>String(x.id)===String(r.id))===i).map(r=>{let v=extra(r);return '<div class="pill"><b>'+escapeHTML(r.name)+'</b> — '+escapeHTML(names[lang]?.[r.service]||'خدمة رعاية')+' — '+escapeHTML(raayaFormatVisitDate(r.date))+'<p>حالة الزيارة: '+escapeHTML(v.state==='pending'?'لم تبدأ':v.state==='start_wait'?'بانتظار تأكيد وصول العميل':v.state==='active'?'الزيارة جارية — تم تأكيد الوصول':v.state==='end_wait'?'بانتظار تأكيد العميل انتهاء الزيارة':'مكتملة')+'</p><div class="raaya-actions">'+(v.state==='pending'?'<button data-visit-id="'+escapeHTML(r.id)+'" data-action="start">بدأت الزيارة</button>':v.state==='active'?'<button data-visit-id="'+escapeHTML(r.id)+'" data-action="end">أنهيت الزيارة</button>':v.state==='start_wait'?'<p class="raaya-waiting">تم إرسال طلب تأكيد الوصول إلى العميل. افتح حساب العميل واضغط «تأكيد» حتى يتمكن الموظف من إنهاء الزيارة.</p>':v.state==='end_wait'?'<p class="raaya-waiting">تم إرسال طلب تأكيد انتهاء الزيارة إلى العميل.</p>':'')+'</div></div>'}).join('')||'لا توجد زيارات مسندة حالياً'}
 document.addEventListener('click',e=>{let b=e.target.closest('[data-visit-id]');if(b)raayaVisitAction(b.dataset.visitId,b.dataset.action)});
 function visitClient(){let el=document.getElementById('requestList');if(!el)return;requests().filter(owned).forEach(r=>{let v=extra(r),box=document.createElement('div');box.className='pill';if(v.state==='start_wait'||v.state==='end_wait'){box.innerHTML='<b>تأكيد '+(v.state==='start_wait'?'بداية':'نهاية')+' الزيارة: '+escapeHTML(r.worker||'')+'</b><div class="raaya-actions"><button>تأكيد</button><button class="secondary">إرسال للمراجعة</button></div>';box.querySelectorAll('button')[0].onclick=()=>raayaConfirm(r.id,true);box.querySelectorAll('button')[1].onclick=()=>raayaConfirm(r.id,false);el.append(box)}if(v.state==='completed'&&r.worker){box=document.createElement('div');box.className='pill';if(r.raayaRating)box.textContent='تم إرسال التقييم';else {box.innerHTML='<b>تقييم الموظف: '+escapeHTML(r.worker)+'</b><form id="raayaRatingForm'+r.id+'"><div class="raaya-stars">'+[1,2,3,4,5].map(n=>'<label><input type="radio" name="stars'+r.id+'" value="'+n+'">'+n+'★</label>').join('')+'</div><textarea maxlength="1000" placeholder="ملاحظات (اختياري)"></textarea><button type="button">إرسال التقييم</button></form>';box.querySelector('button').onclick=()=>raayaRate(r.id)}el.append(box)}})}
-function adminExtra(){let el=document.getElementById('raayaEmployeeRecords');if(!el)return;let a=requests(),names=[...new Set([...a.map(x=>x.worker).filter(Boolean),...get('hours').map(x=>x.employee).filter(Boolean),...get('jobs').filter(x=>x.status==='مقبول').map(x=>x.name).filter(Boolean)])];el.innerHTML=names.map(n=>{let rr=a.filter(r=>r.worker===n),hh=get('hours').filter(h=>h.employee===n),worked=rr.filter(r=>extra(r).state==='completed'),sum=worked.reduce((s,r)=>s+(extra(r).hours||0),0)+hh.reduce((s,h)=>s+(Number(h.h)||0),0);return '<div class="pill"><b>'+escapeHTML(n)+'</b><p>الزيارات المكتملة: '+worked.length+' | الساعات المسجلة: '+sum.toFixed(2)+' (تشمل الساعات اليدوية)</p>'+rr.filter(r=>r.raayaRating).map(r=>'<p>التقييم: '+r.raayaRating.stars+'/5 — '+escapeHTML(r.raayaRating.notes||'بدون ملاحظات')+'</p>').join('')+'<p>الراتب المستحق: يحتاج اعتماد الإدارة وتحديد الأجر</p>'+rr.filter(r=>extra(r).review).map(r=>'<p>زيارة تحتاج مراجعة: '+escapeHTML(r.name)+'</p>').join('')+'</div>'}).join('')||'<p>لا يوجد موظفون مسجلون بعد.</p>'}
+function adminExtra(){const el=document.getElementById('raayaEmployeeRecords');if(!el)return;if(typeof window.raayaRenderCloudEmployeeRecords==='function'){window.raayaRenderCloudEmployeeRecords();return;}el.textContent='بانتظار الاتصال بخدمة Firebase…';}
 let admin=document.getElementById('admin');if(admin){let h=document.createElement('div');h.innerHTML='<button type="button" class="raaya-blue-action" onclick="raayaToggleEmployeeRecords()">سجل الموظفين ومتابعة الزيارات</button><div id="raayaEmployeeRecords"></div>';admin.append(h)}
 window.visitStaff=visitStaff;
 const oldStaff=window.staffView;window.staffView=function(){oldStaff.apply(this,arguments);refreshBell()};
@@ -693,7 +704,7 @@ try {
  const cfg=JSON.parse(document.getElementById('raaya-firebase-config').textContent);
  const {initializeApp,getApps}=await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js');
  const app=getApps().find(a=>a.name==='[DEFAULT]')||initializeApp(cfg);
- const [{getAuth,signInWithEmailAndPassword,signInAnonymously,signOut,onAuthStateChanged,EmailAuthProvider,linkWithCredential,reload},{getDatabase,ref,set,get,onValue,update,runTransaction}]=await Promise.all([
+ const [{getAuth,signInWithEmailAndPassword,signInAnonymously,signOut,onAuthStateChanged,EmailAuthProvider,linkWithCredential,reload},{getDatabase,ref,set,get,onValue,update,runTransaction,serverTimestamp}]=await Promise.all([
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js')]);
  const auth=getAuth(app),db=getDatabase(app);
@@ -718,8 +729,8 @@ try {
   staffSubmittedHoursOff=onValue(ref(db,'raayaSubmittedHours/'+u.uid),snap=>{
     if(current()?.uid!==u.uid)return;
     window.raayaStaffHoursData=Object.values(snap.val()||{}).filter(r=>r?.employeeUid===u.uid);
-    window.raayaRenderStaffHours();
-  },()=>{window.raayaStaffHoursData=null;window.raayaRenderStaffHours();});
+    window.raayaRenderStaffHours();if(latestHoursSnapshot!==null&&hoursLedgerPanel)showHoursLedger(latestHoursSnapshot,false);
+  },()=>{window.raayaStaffHoursData=null;window.raayaRenderStaffHours();if(latestHoursSnapshot!==null&&hoursLedgerPanel)showHoursLedger(latestHoursSnapshot,false);});
  };
  window.raayaRenderStaffHours=()=>{
   const host=document.getElementById('hoursList');if(!host)return;host.replaceChildren();
@@ -749,7 +760,7 @@ try {
    for(const {uid,id,r} of entries){
     const line=document.createElement('div');line.className='pill';line.dataset.sharedStatus=r.status||'قيد المراجعة';
     line.textContent=[r.employee||uid,r.date,Number(r.hours??r.h)+' ساعات',r.status||'قيد المراجعة'].join(' — ');
-    if(r.status==='قيد المراجعة')for(const [title,status] of [['اعتماد الساعات','معتمدة'],['رفض الساعات','مرفوضة']]){const b=document.createElement('button');b.type='button';b.textContent=title;b.onclick=async()=>{if(!isFirebaseAdmin(current()))return;b.disabled=true;try{const result=await runTransaction(ref(db,'raayaSubmittedHours/'+uid+'/'+id),old=>old&&old.status==='قيد المراجعة'?{...old,status,reviewedBy:current().uid,reviewedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)alert('لم يتم اعتماد التعديل');}catch(e){alert('تعذر حفظ حالة الساعات: '+(e.code||e.message))}finally{b.disabled=false}};line.append(b)}
+    if(r.status==='قيد المراجعة')for(const [title,status] of [['اعتماد الساعات','معتمدة'],['رفض الساعات','مرفوضة']]){const b=document.createElement('button');b.type='button';b.textContent=title;b.onclick=async()=>{if(!isFirebaseAdmin(current()))return;b.disabled=true;try{const actor=current().uid;const result=await runTransaction(ref(db,'raayaSubmittedHours/'+uid+'/'+id),old=>old&&old.status==='قيد المراجعة'?{...old,status,reviewedBy:actor,reviewedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)alert('لم يتم اعتماد التعديل');else await window.raayaAuditAfter(db,auth,actor,status==='معتمدة'?'hours_approved':'hours_rejected',uid+'/'+id);}catch(e){alert('تعذر حفظ حالة الساعات: '+(e.code||e.message))}finally{b.disabled=false}};line.append(b)}
     box.append(line);
    }
    window.raayaApplySharedFilters?.();
@@ -821,7 +832,7 @@ try {
    if(save?.disabled)return;
    if(save)save.disabled=true;
    msg.textContent='بانتظار تأكيد الحفظ من Firebase…';
-   try{await set(companyBankRef,data);if(current()?.uid===u.uid)msg.textContent='تم حفظ بيانات حساب الشركة في Firebase بنجاح.';}
+   try{await window.raayaAuditAtomic(db,auth,u.uid,{raayaCompanyBank:data},'company_bank_updated','company');if(current()?.uid===u.uid)msg.textContent='تم حفظ بيانات حساب الشركة في Firebase بنجاح.';}
    catch(e){if(current()?.uid===u.uid)msg.textContent='لم يتم حفظ الحساب في Firebase: '+(e.code||e.message);}
    finally{if(save)save.disabled=false;}
  };
@@ -859,13 +870,13 @@ try {
  let activationStops=[],activationSession=null,activationJob=null,activationSettings=null,jobsReady=false,settingsReady=false;
  const approved=r=>r&&['مقبول','مقبولة','accepted'].includes(String(r.status||'').trim());
  const activated=()=>!!activationSession&&jobsReady&&settingsReady&&activationJob?.ownerUid===activationSession&&approved(activationJob)&&activationSettings?.active===true;
- const statusText=()=>{if(!activationSession)return 'سجّل الدخول برقم الهاتف وكلمة المرور.';if(!jobsReady||!settingsReady)return 'بانتظار تأكيد حالة الحساب من Firebase.';const j=activationJob;if(!j)return 'لم يُرسل طلب توظيف لهذا الحساب بعد. أكمل نموذج التوظيف.';if(j.status==='مرفوض')return 'تم رفض طلب التوظيف.';if(!approved(j))return 'طلب التوظيف قيد مراجعة الإدارة. سيظهر إشعار الموافقة هنا. معرّف المطابقة: '+activationSession;if(!activated())return 'الحساب غير مفعّل. راجع الإدارة.';return 'تم تفعيل حسابك من الإدارة. يمكنك استخدام خدمات الموظف.'+(Number(activationSettings.rate)>0?' أجر الساعة: '+Number(activationSettings.rate)+' شيكل.':' سيتم تحديد أجر الساعة لاحقاً.');};
+ const statusText=()=>{if(!activationSession)return 'سجّل الدخول برقم الهاتف وكلمة المرور.';if(!jobsReady||!settingsReady)return 'بانتظار تأكيد حالة الحساب من Firebase.';const j=activationJob;if(!j)return 'لم يُرسل طلب توظيف لهذا الحساب بعد. أكمل نموذج التوظيف.';if(j.status==='مرفوض')return 'تم رفض طلب التوظيف. يمكنك تحديث بياناتك وإعادة إرسال الطلب من أريد العمل معكم بنفس رقم الهاتف وكلمة المرور.';if(!approved(j))return 'طلب التوظيف قيد مراجعة الإدارة. سيظهر إشعار الموافقة هنا. معرّف المطابقة: '+activationSession;if(!activated())return 'الحساب غير مفعّل. راجع الإدارة.';return 'تم تفعيل حسابك من الإدارة. يمكنك استخدام خدمات الموظف.'+(Number(activationSettings.rate)>0?' أجر الساعة: '+Number(activationSettings.rate)+' شيكل.':' سيتم تحديد أجر الساعة لاحقاً.');};
  const displayActivation=()=>{const msg=statusText();activationNotice.textContent=msg;enrollNotice.textContent=msg;if(phoneStaff.classList.contains('raaya-phone-pending')===activated())phoneStaff.classList.toggle('raaya-phone-pending',!activated());if(activated()&&current()?.uid===activationSession&&!phoneStaff.classList.contains('hide')){person=String(activationJob.name||'');role='staff';elem('staffName').textContent=person;elem('loginName').value=person;elem('loginPhone').value=activationJob.phone||'';}};
  const stopActivation=()=>{activationStops.forEach(f=>f());activationStops=[];activationSession=null;activationJob=null;activationSettings=null;jobsReady=settingsReady=false;displayActivation();};
  const watchActivation=u=>{if(activationSession===u?.uid)return;stopActivation();if(!isEmployeeAccount(u))return;activationSession=u.uid;displayActivation();const fail=()=>{if(current()?.uid!==u.uid)return;jobsReady=settingsReady=false;displayActivation();};
  activationStops.push(onValue(ref(db,'raayaShared/jobs/'+u.uid),snap=>{if(current()?.uid!==u.uid)return;const v=snap.val()||{};activationJob=v.activation?.activationMode==='phone_password'?v.activation:null;jobsReady=true;displayActivation();},fail));
  activationStops.push(onValue(ref(db,'raayaEmployeeSettings/'+u.uid),snap=>{if(current()?.uid!==u.uid)return;activationSettings=snap.val();settingsReady=true;displayActivation();},fail));};
- const phoneSession=async (raw,password,create)=>{const n=normalizedPhone(raw);if(!n)throw Error('أدخل رقم هاتف محمول صحيحاً.');if(isFirebaseAdmin(current()))throw Error('اخرج من حساب الإدارة أولاً.');const alias=await employeeAlias(n);let u=current();if(u&&!u.isAnonymous&&u.email!==alias)throw Error('اخرج من الحساب الحالي أولاً.');if(!password|| (create&&password.length<8))throw Error('أدخل كلمة مرور من 8 أحرف على الأقل.');if(create&&u?.email!==alias){u=await ensurePreviewAuth();if(!u.isAnonymous)throw Error('اخرج من الحساب الحالي أولاً.');u=(await linkWithCredential(u,EmailAuthProvider.credential(alias,password))).user;}u=(await signInWithEmailAndPassword(auth,alias,password)).user;await u.getIdToken(true);if(!isEmployeeAccount(u)||current()?.uid!==u.uid)throw Error('تعذر تأكيد جلسة الموظف');watchActivation(u);return {u,n};};
+ const phoneSession=async (raw,password,create)=>{const n=normalizedPhone(raw);if(!n)throw Error('أدخل رقم هاتف محمول صحيحاً.');if(isFirebaseAdmin(current()))throw Error('اخرج من حساب الإدارة أولاً.');const alias=await employeeAlias(n);let u=current();if(u&&!u.isAnonymous&&u.email!==alias)throw Error('اخرج من الحساب الحالي أولاً.');if(!password|| (create&&password.length<8))throw Error('أدخل كلمة مرور من 8 أحرف على الأقل.');if(create&&u?.email!==alias){u=await ensurePreviewAuth();if(!u.isAnonymous)throw Error('اخرج من الحساب الحالي أولاً.');try{u=(await linkWithCredential(u,EmailAuthProvider.credential(alias,password))).user;}catch(e){if(!['auth/email-already-in-use','auth/credential-already-in-use'].includes(e.code))throw e; /* Existing account: require its actual password. */}}u=(await signInWithEmailAndPassword(auth,alias,password)).user;await u.getIdToken(true);if(!isEmployeeAccount(u)||current()?.uid!==u.uid)throw Error('تعذر تأكيد جلسة الموظف');watchActivation(u);return {u,n};};
  elem('raayaEnrollResume').onclick=async()=>{const b=elem('raayaEnrollResume'),p=elem('raayaEnrollPass');b.disabled=true;try{await phoneSession(elem('jobPhone').value,p.value,false);displayActivation();}catch(e){enrollNotice.textContent='تعذر الدخول. تأكد من الرقم وكلمة المرور.';}finally{p.value='';b.disabled=false;}};
  elem('raayaStaffSignIn').onclick=async()=>{const b=elem('raayaStaffSignIn'),p=elem('raayaStaffPass');b.disabled=true;try{const {u}=await phoneSession(elem('raayaStaffPhone').value,p.value,false);displayActivation();beginEmployeeAssignments(u);refreshStaffHours(u);}catch(e){activationNotice.textContent='تعذر الدخول. تأكد من الرقم وكلمة المرور أو راجع الإدارة.';}finally{p.value='';b.disabled=false;}};
  onAuthStateChanged(auth,u=>{if(isEmployeeAccount(u))watchActivation(u);else stopActivation();});
@@ -874,6 +885,11 @@ try {
  const fillStaffPhone=()=>{if(!elem('raayaStaffPhone').value)elem('raayaStaffPhone').value=elem('loginPhone').value||'';if(activated())displayActivation();};
  new MutationObserver(fillStaffPhone).observe(phoneStaff,{attributes:true,attributeFilter:['class']});
  const hasPhoneEnrollment=r=>r?.activationMode==='phone_password'&&r.sourceId==='activation';
+ const jobAttempt=r=>Number.isSafeInteger(r?.attempt)&&r.attempt>0?r.attempt:0;
+ function jobDateLabel(value){if(value==null||value==='')return 'غير متوفر';const d=new Date(typeof value==='string'&&/^\d+$/.test(value)?Number(value):value);if(!Number.isFinite(d.getTime())||d.getTime()<=0)return 'غير متوفر';return new Intl.DateTimeFormat('ar-PS',{timeZone:'Asia/Hebron',dateStyle:'medium',timeStyle:'short'}).format(d);}
+ function appendJobDetails(card,r){for(const [label,value] of [['الجنس',r.gender],['الخبرة والملاحظات',r.experience],['تاريخ ووقت تقديم الطلب',jobDateLabel(r.createdAt)],['عدد مرات التقديم',jobAttempt(r)||'غير متوفر']]){const p=document.createElement('p');p.textContent=label+': '+(String(value??'').trim()||'غير متوفر');card.append(p);}}
+ function nextJobRecord(old,record){if(old==null)return {...record,attempt:1};if(old.status!=='مرفوض'||old.ownerUid!==record.ownerUid||old.sourceId!=='activation'||old.activationMode!=='phone_password'||old.phone!==record.phone)return;return {...record,attempt:jobAttempt(old)+1};}
+
  const legacyJobNote=()=>{const p=document.createElement('p');p.textContent='طلب قديم: على الموظف إنشاء حسابه بكلمة مرور خاصة به وإرسال طلب تفعيل جديد. لا تُصدر الإدارة كلمة مرور.';return p;};
 
  const sharedCache=new Map();let jobsLoadState='loading';
@@ -955,7 +971,9 @@ try {
        patch={name:name.trim(),city:city.trim(),date:date.trim()};
      }else if(kind==='delete'){
        if(old.status!=='مكتملة'||old.raayaVisit?.state!=='completed')throw Error('الحذف متاح بعد انتهاء الرعاية المؤكدة فقط');
+       if(Number(old.amount)>0&&old.payment!=='تم الدفع')throw Error('لا تحذف طلباً بمبلغ مستحق قبل تأكيد استلام الدفعة');
        if(!confirm('حذف الطلب المكتمل من قائمة الطلبات؟ ستبقى سجلات الساعات المعتمدة.'))return;
+       if(!await syncApprovedVisitHours(old))throw Error('لا يمكن حذف الزيارة قبل التأكد من حفظ ساعاتها');
      }else if(kind==='assign'||kind==='replace'){
        if(terminal(old))throw Error('هذا الطلب غير متاح للتعيين أو الاستبدال');
        if(['قيد المراجعة','بانتظار موافقة الإدارة'].includes(old.status))throw Error('وافق على الطلب أولاً');
@@ -978,7 +996,7 @@ try {
            if(event.exists()||confirmation.exists())throw Error('هناك زيارة مسجلة أو بانتظار التأكيد؛ راجعها قبل الاستبدال');
          }
          if(!confirm('استبدال '+old.worker+' بالموظف '+worker+'؟'))return;
-         const entry={from:old.worker||'',fromUid:old.employeeUid,to:worker,toUid:employeeUid,at:Date.now(),by:u.uid};
+         const entry={from:old.worker||'',fromUid:old.employeeUid,to:worker,toUid:employeeUid,at:Date.now(),by:u.uid,date:old.date||old.visitDate||'',time:old.time||old.visitTime||''};
          patch.replacementHistory={...(old.replacementHistory||{}),['r_'+Date.now()]:entry};
        }
      }else return;
@@ -989,6 +1007,7 @@ try {
      sharedActionStatus('جاري حفظ الإجراء…');
      const changes={};const base=requestPath(old),rid=String(old.sourceId);
      if(kind==='delete'){
+       changes['raayaEmployeeVisitArchive/'+old.ownerUid+'/'+rid]=staffArchiveSnapshot(old,u.uid);
        changes[base]=null;
        if(old.employeeUid)changes['raayaEmployeeAssignments/'+old.employeeUid+'/'+rid]=null;
      }else{
@@ -1003,7 +1022,7 @@ try {
        if(kind==='replace'){changes['raayaEmployeeAssignments/'+old.employeeUid+'/'+rid]=null;const f=feedback[old.ownerUid]?.[rid]?.replacement;if(f?.status==='pending')changes['raayaCareFeedback/'+old.ownerUid+'/'+rid+'/replacement']={...f,status:'approved',reviewedAt:Date.now(),reviewedBy:u.uid};}
      }
      // Atomic multi-location write: no partial assignment if any path is denied.
-     await update(ref(db),changes);
+     await window.raayaAuditAtomic(db,auth,u.uid,changes,'request_'+kind,old.ownerUid+'/'+rid);
      const msg=kind==='replace'?'تم استبدال الموظف وحفظ الإسناد الجديد.':kind==='assign'?'تم تعيين الموظف وحفظ الزيارة في حسابه.':'تم حفظ الإجراء على Firebase.';
      sharedActionStatus(msg);alert(msg);
    }catch(e){const msg='لم يتم تنفيذ الإجراء: '+(e.code||e.message||'تحقق من الاتصال');sharedActionStatus(msg);alert(msg);}
@@ -1049,33 +1068,35 @@ try {
          startConfirmed:true,endConfirmed:true,hours,approvedByAdminUid:u.uid,approvedAt:Date.now(),
          source:'confirmed-cloud-events'},adminUpdatedAt:Date.now()};
      },{applyLocally:false});
-     sharedActionStatus(result.committed?'تم اعتماد الزيارة في سجل الطلب المشترك. الساعات جاهزة للمراجعة، والراتب غير معتمد.':'لم يتم الاعتماد: تغيّر الطلب أو سبق اعتماده.');
+     if(result.committed){await window.raayaAuditAfter(db,auth,u.uid,'visit_approved',owner+'/'+id);const synced=await syncApprovedVisitHours(result.snapshot.val());if(!synced)sharedActionStatus('تم اعتماد الزيارة لكن لم تُحفظ الساعات بعد. أعد المزامنة من الطلب المكتمل.');}
+     else sharedActionStatus('لم يتم الاعتماد: تغيّر الطلب أو سبق اعتماده.');
    }catch(e){sharedActionStatus('فشل اعتماد الزيارة: '+(e.code||e.message));}
  };
 
  // Approved-hours cloud ledger: one immutable source per approved visit.
  // Salary approval and payment remain separate administrative actions.
  const syncApprovedVisitHours=async(r)=>{
-   const u=current();if(!u){sharedActionStatus('يلزم تسجيل الدخول');return;}
+   const u=current();if(!u){sharedActionStatus('يلزم تسجيل الدخول');return false;}
    const token=await u.getIdTokenResult(true);
-   if(!isFirebaseAdmin(u)){sharedActionStatus('صلاحية الإدارة مطلوبة');return;}
+   if(!isFirebaseAdmin(u)){sharedActionStatus('صلاحية الإدارة مطلوبة');return false;}
    const owner=safeId(r.ownerUid||''),id=safeId(r.sourceId||''),employee=safeId(r.employeeUid||'');
-   if(!owner||!id||!employee){sharedActionStatus('معرّفات الطلب والموظف غير مكتملة');return;}
+   if(!owner||!id||!employee){sharedActionStatus('معرّفات الطلب والموظف غير مكتملة');return false;}
    const live=(await get(ref(db,'raayaShared/requests/'+owner+'/'+id))).val();
    const visit=live?.raayaVisit;
    if(!live||live.ownerUid!==owner||live.sourceId!==id||live.employeeUid!==employee||
       live.status!=='مكتملة'||visit?.state!=='completed'||visit?.source!=='confirmed-cloud-events'||
       !visit?.startConfirmed||!visit?.endConfirmed||!visit?.approvedByAdminUid||
       !Number.isFinite(Number(visit.hours))||Number(visit.hours)<=0){
-     sharedActionStatus('لا يمكن مزامنة الساعات: الزيارة غير معتمدة سحابياً بالكامل');return;
+     sharedActionStatus('لا يمكن مزامنة الساعات: الزيارة غير معتمدة سحابياً بالكامل');return false;
    }
    const start=Date.parse(visit.startedAt),end=Date.parse(visit.endedAt);
    const hours=Math.round((end-start)/3600000*10000)/10000;
    if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start||
       end-start>86400000||Math.abs(hours-Number(visit.hours))>0.00011){
-     sharedActionStatus('لا يمكن مزامنة الساعات: المدة غير مطابقة');return;
+     sharedActionStatus('لا يمكن مزامنة الساعات: المدة غير مطابقة');return false;
    }
    const key=safeId(owner+'_'+id);
+   if(key!==owner+'_'+id)throw Error('معرف الزيارة طويل أو غير صالح');
    const target=ref(db,'raayaApprovedVisitHours/'+employee+'/'+key);
    const entry={ownerUid:owner,requestId:id,employeeUid:employee,worker:live.worker||'',
      hours,month:new Date(end).toISOString().slice(0,7),startedAt:visit.startedAt,
@@ -1083,9 +1104,125 @@ try {
      source:'confirmed-cloud-events',syncedByAdminUid:u.uid,syncedAt:Date.now()};
    try{
      const result=await runTransaction(target,old=>old==null?entry:undefined,{applyLocally:false});
-     sharedActionStatus(result.committed?'تمت مزامنة ساعات الزيارة إلى السجل السحابي، دون اعتماد الراتب.':'الساعات مسجلة مسبقاً؛ لم تتكرر.');
-   }catch(e){sharedActionStatus('تعذر مزامنة الساعات: '+(e.code||e.message)+' — راجع قواعد Firebase');}
+     const saved=result.snapshot.val();
+     if(!saved||saved.ownerUid!==owner||saved.requestId!==id||saved.employeeUid!==employee||Number(saved.hours)!==hours||saved.month!==entry.month||saved.source!==entry.source)throw Error('سجل ساعات موجود لكنه غير مطابق للزيارة');
+     if(result.committed)await window.raayaAuditAfter(db,auth,u.uid,'visit_hours_synced',owner+'/'+id);
+     sharedActionStatus(result.committed?'تمت مزامنة ساعات الزيارة إلى السجل السحابي، دون اعتماد الراتب.':'الساعات مسجلة مسبقاً؛ لم تتكرر.');return true;
+   }catch(e){sharedActionStatus('تعذر مزامنة الساعات: '+(e.code||e.message)+' — راجع قواعد Firebase');return false;}
  };
+ // Admin-only live visit projection. Canonical request and payroll are not modified.
+ let adminVisitEvents={},adminVisitConfirmations={},adminVisitRead={events:'loading',confirmations:'loading'};
+ function adminVisitState(r,events=adminVisitEvents,confirmations=adminVisitConfirmations,read=adminVisitRead){
+   if(terminal(r))return r.raayaVisit?.state==='completed'||r.status==='مكتملة'?'completed':'rejected';
+   if(!r.employeeUid)return 'unassigned';
+   const uid=String(r.employeeUid),owner=String(r.ownerUid||''),id=String(r.sourceId||'');
+   if(!uid||!owner||!id||safeId(uid)!==uid||safeId(owner)!==owner||safeId(id)!==id)return 'error';
+   const valid=(v,action)=>!!(v&&v.employeeUid===uid&&v.ownerUid===owner&&String(v.requestId)===id&&v.action===action&&Number.isFinite(Number(v.createdAt))&&Number(v.createdAt)>0);
+   const start=events[uid]?.[id+'_start'],end=events[uid]?.[id+'_end'];
+   const hasStart=valid(start,'start'),hasEnd=valid(end,'end');
+   if(read.events!=='ready')return read.events;
+   if(!hasStart)return hasEnd?'error':'ready';
+   if(read.confirmations!=='ready')return read.confirmations==='error'?'started_error':'started_loading';
+   const confirmed=(action,event)=>{const key=id+'_'+action,c=confirmations[owner]?.[key];return valid(c,action)&&c.employeeEventId===key&&Number(c.createdAt)>=Number(event.createdAt);};
+   if(!confirmed('start',start))return 'start_wait';
+   if(hasEnd&&Number(end.createdAt)>=Number(start.createdAt))return confirmed('end',end)?'finished':'end_wait';
+   return 'active';
+ }
+ const adminVisitLabels={unassigned:'لم يُعيّن موظف',ready:'زيارة مسندة — لم تبدأ',start_wait:'بدأت الزيارة — بانتظار تأكيد العميل',active:'قيد التنفيذ — أكد العميل البداية',end_wait:'بانتظار تأكيد العميل انتهاء الزيارة',finished:'انتهت بتأكيد العميل — بانتظار اعتماد الإدارة',completed:'مكتملة ومعتمدة',rejected:'مرفوضة',loading:'جاري تحميل حالة الزيارة…',error:'تعذر التحقق من حالة الزيارة',started_loading:'بدأت الزيارة — جاري تحميل التأكيد',started_error:'بدأت الزيارة — تعذر قراءة تأكيد العميل'};
+ // Reuse the authenticated shared visit projection in the administration tracking page.
+ function renderAdminVisitTracking(){
+   const host=document.getElementById('raayaAdminVisitReminders');if(!host)return;
+   host.replaceChildren();
+   const line=(parent,tag,text)=>{const node=document.createElement(tag);node.textContent=text;parent.append(node);return node;};
+   if(!isFirebaseAdmin(current())){line(host,'p','يلزم تسجيل دخول الإدارة إلى Firebase.');return;}
+   const load=sharedPanel.dataset.requestLoadState;
+   if(load!=='ready'){line(host,'p',load==='error'?'تعذر تحميل الزيارات من Firebase.':'جاري تحميل الزيارات من Firebase…');return;}
+   const rows=(sharedCache.get('requests')||[]).filter(r=>!hiddenRequestKeys.has(String(r.ownerUid)+'/'+String(r.sourceId))&&!['مرفوض','مرفوض من الإدارة','ملغي','ملغاة','cancelled','rejected'].includes(String(r.status||'').trim())&&adminVisitState(r)!=='rejected');
+   rows.sort((a,b)=>String(a.date||a.visitDate||a.scheduledDate||'').localeCompare(String(b.date||b.visitDate||b.scheduledDate||''))||String(a.time||a.visitTime||'').localeCompare(String(b.time||b.visitTime||'')));
+   line(host,'h3','متابعة الزيارات والتذكيرات');
+   line(host,'p','الزيارات: '+rows.length+' | قيد التنفيذ: '+rows.filter(r=>adminVisitState(r)==='active').length+' | بانتظار تأكيد العميل: '+rows.filter(r=>['start_wait','end_wait'].includes(adminVisitState(r))).length+' | بانتظار اعتماد الإدارة: '+rows.filter(r=>adminVisitState(r)==='finished').length+' | مكتملة: '+rows.filter(r=>adminVisitState(r)==='completed').length);
+   if(adminVisitRead.events==='error'||adminVisitRead.confirmations==='error')line(host,'p','تعذر قراءة بعض أحداث الزيارة أو تأكيدات العميل؛ لا تعتبر الحالة غير المؤكدة مكتملة.');
+   if(!rows.length){line(host,'p','لا توجد زيارات متاحة حالياً.');return;}
+   for(const r of rows){
+     const box=document.createElement('div');box.className='pill';host.append(box);
+     const state=adminVisitState(r), job=(sharedCache.get('jobs')||[]).find(j=>j.ownerUid===r.employeeUid&&['مقبول','مقبولة','accepted'].includes(String(j.status||'').trim()));
+     line(box,'b',r.name||r.clientName||r.client||'طلب رعاية');
+     line(box,'p','الموظف: '+(r.worker||job?.name||(r.employeeUid?'موظف معيّن — الاسم غير متاح':'غير معيّن')));
+     const date=r.visitDate||r.date||r.scheduledDate||'',time=r.visitTime||r.time||'';
+     line(box,'p','الموعد: '+([date,time].filter(Boolean).join(' — ')||'غير محدد'));
+     line(box,'p','حالة الزيارة: '+(adminVisitLabels[state]||state));
+     if(r.city)line(box,'p','المدينة: '+r.city);
+     if(state==='ready'&&date){const when=Date.parse(String(date).includes('T')?String(date):String(date)+'T'+(time?String(time).slice(0,5):'00:00')+':00');if(Number.isFinite(when)){const minutes=(when-Date.now())/60000;line(box,'p',minutes<0?'الموعد مضى — لم تُسجل بداية الزيارة':minutes<=60?'تذكير: الموعد خلال ساعة':'موعد قادم');}}
+     if(state==='completed'&&r.raayaVisit?.source==='confirmed-cloud-events'&&Number.isFinite(Number(r.raayaVisit.hours)))line(box,'p','مدة الزيارة المعتمدة: '+Number(r.raayaVisit.hours).toFixed(2)+' ساعة');
+   }
+ }
+ window.raayaRenderAdminVisitTracking=renderAdminVisitTracking;
+ const adminProgressStates=new Set(['start_wait','active','end_wait','finished','started_loading','started_error']);
+ // Employee history is a read-only projection; it never writes hours or payroll.
+ let staffArchive={},staffApproved={},staffHistoryRead={archive:'loading',approved:'loading'};
+ function staffArchiveSnapshot(r,actor){
+   const visit=r.raayaVisit||{};
+   return {ownerUid:r.ownerUid,sourceId:String(r.sourceId),employeeUid:r.employeeUid,worker:r.worker||'',name:r.name||r.client||'',date:r.date||r.visitDate||'',time:r.time||r.visitTime||'',status:'مكتملة',city:r.city||'',service:r.service??'',...(r.amount!=null&&Number.isFinite(Number(r.amount))?{amount:r.amount}:{}),payment:r.payment||'',raayaVisit:{state:'completed',source:visit.source||'',hours:visit.hours??0,startedAt:visit.startedAt||'',endedAt:visit.endedAt||''},replacementHistory:r.replacementHistory||{},archivedBy:actor,archivedAt:Date.now()};
+ }
+ function buildStaffHistory(jobs,settings,requests,archives,approved){
+   const workers=new Map();
+   const ensure=(uid,name)=>{if(!uid)return null;let w=workers.get(uid);if(!w){w={name:'',visits:[],keys:new Set()};workers.set(uid,w);}if(!w.name&&name)w.name=String(name);return w;};
+   const preferred=new Map();for(const j of jobs||[]){if(j.ownerUid&&['مقبول','مقبولة','accepted'].includes(String(j.status||'').trim())&&(!preferred.has(j.ownerUid)||hasPhoneEnrollment(j)))preferred.set(j.ownerUid,j);}
+   for(const [uid,j] of preferred)ensure(uid,j.name);
+   for(const [uid,setting] of Object.entries(settings||{}))if(setting&&typeof setting==='object')ensure(uid,setting.name);
+   const add=(uid,name,r,key)=>{const w=ensure(uid,name);if(w&&!w.keys.has(key)){w.keys.add(key);w.visits.push(r);}};
+   const put=(r,archived)=>{if(!r||!r.ownerUid||!r.sourceId)return;const key=String(r.ownerUid)+'/'+String(r.sourceId);
+     if(r.employeeUid)add(r.employeeUid,r.worker,{...r,staffArchived:archived},key+'/current');
+     for(const [id,h] of Object.entries(r.replacementHistory||{})){if(!h?.fromUid)continue;add(h.fromUid,h.from,{name:r.name||r.client||'طلب رعاية',date:h.date||'',time:h.time||'',staffReplaced:true,staffReplacedAt:h.at,staffReplacementName:h.to||''},key+'/replace/'+id);}
+   };
+   for(const r of requests||[])put(r,false);
+   for(const rows of Object.values(archives||{}))for(const r of Object.values(rows||{}))put(r,true);
+   for(const [uid,rows] of Object.entries(approved||{}))for(const r of Object.values(rows||{})){
+     if(!r?.ownerUid||!r.requestId||r.employeeUid!==uid||r.source!=='confirmed-cloud-events'||!Number.isFinite(Number(r.hours))||Number(r.hours)<=0)continue;
+     const key=String(r.ownerUid)+'/'+String(r.requestId)+'/current';
+     add(uid,r.worker,{name:'زيارة سابقة — تفاصيل الطلب غير متاحة',date:String(r.startedAt||'').slice(0,10),status:'مكتملة',staffHoursOnly:true,raayaVisit:{state:'completed',source:r.source,hours:r.hours}},key);
+   }
+   return workers;
+ }
+ function renderCloudEmployeeRecords(){
+   const host=document.getElementById('raayaEmployeeRecords');if(!host)return;host.replaceChildren();
+   const line=(parent,tag,value)=>{const el=document.createElement(tag);el.textContent=value;parent.append(el);return el;};
+   if(!isFirebaseAdmin(current())){line(host,'p','يلزم تسجيل دخول الإدارة إلى Firebase.');return;}
+   host.hidden=false;
+   const requestState=sharedPanel.dataset.requestLoadState;
+   if(jobsLoadState!=='ready'||requestState!=='ready'){
+     line(host,'p',jobsLoadState==='error'||requestState==='error'?'تعذر تحميل سجل الموظفين أو الزيارات من Firebase.':'جاري تحميل سجل الموظفين والزيارات من Firebase…');return;
+   }
+   if(!employeeSettingsReady)line(host,'p','إعدادات الموظفين لم تُحمّل بعد؛ قد يكون السجل ناقصاً.');
+   if(Object.values(staffHistoryRead).some(v=>v!=='ready'))line(host,'p',Object.values(staffHistoryRead).includes('error')?'تعذر قراءة بعض الأرشيف أو الساعات السابقة من Firebase؛ السجل المعروض قد يكون ناقصاً.':'جاري تحميل أرشيف الزيارات والساعات السابقة…');
+   const workers=buildStaffHistory(sharedCache.get('jobs'),employeeSettings,sharedCache.get('requests'),staffArchive,staffApproved);
+   if(!workers.size){line(host,'p','لا توجد سجلات موظفين متاحة في Firebase.');return;}
+   for(const [uid,employee] of workers){
+     const box=document.createElement('div');box.className='pill';host.append(box);line(box,'b',employee.name||'اسم الموظف غير متاح');
+     if(!employee.name)line(box,'p','معرّف الحساب للمراجعة: '+uid);
+     if(employeeSettingsReady&&employeeSettings[uid])line(box,'p',employeeSettings[uid].active===true?'موظف فعّال':employeeSettings[uid].active===false?'موظف غير فعّال':'حالة التفعيل غير محددة');
+     else line(box,'p','حالة التفعيل غير متاحة');
+     const completed=employee.visits.filter(r=>!r.staffReplaced&&adminVisitState(r)==='completed');
+     const hours=completed.reduce((sum,r)=>sum+(r.raayaVisit?.source==='confirmed-cloud-events'&&Number.isFinite(Number(r.raayaVisit.hours))?Number(r.raayaVisit.hours):0),0);
+     const currentVisits=employee.visits.filter(r=>!r.staffArchived&&!r.staffHoursOnly&&!r.staffReplaced).length;
+     line(box,'p','الزيارات في الطلبات الحالية: '+currentVisits+' | المكتملة (بما فيها السابقة): '+completed.length+' | الاستبدالات السابقة: '+employee.visits.filter(r=>r.staffReplaced).length+' | مدة الزيارات المعتمدة: '+hours.toFixed(2)+' ساعة');
+     if(!employee.visits.length)line(box,'p','لا توجد زيارات مسجلة لهذا الموظف.');
+     for(const r of employee.visits){const state=r.staffReplaced?'استُبدل الموظف قبل بدء الزيارة — لا ساعات':(adminVisitLabels[adminVisitState(r)]||adminVisitState(r))+(r.staffArchived?' — مؤرشفة بعد حذف الطلب':'');line(box,'p',[r.name||r.client||'طلب رعاية',r.date||'',r.time||'',state,r.staffReplaced&&r.staffReplacementName?'الموظف البديل: '+r.staffReplacementName:''].filter(Boolean).join(' — '));}
+     line(box,'p','الساعات والرواتب تُراجع من أقسامها المخصصة.');
+   }
+ }
+ window.raayaRenderCloudEmployeeRecords=renderCloudEmployeeRecords;
+ // Archive is a read-only projection of the existing admin-only archive.
+ function deletedRequestArchiveRows(archives,live,hidden){
+   const liveKeys=new Set((live||[]).filter(r=>r?.ownerUid&&r?.sourceId).map(r=>String(r.ownerUid)+'/'+String(r.sourceId)));
+   const rows=[];
+   for(const [owner,items] of Object.entries(archives||{}))for(const [id,r] of Object.entries(items||{})){
+     const key=owner+'/'+id;
+     if(!r||r.ownerUid!==owner||String(r.sourceId)!==id||r.status!=='مكتملة'||r.raayaVisit?.state!=='completed'||liveKeys.has(key)||hidden?.has(key))continue;
+     rows.push(r);
+   }
+   return rows.sort((a,b)=>(Number(b.archivedAt)||0)-(Number(a.archivedAt)||0));
+ }
  const renderShared=()=>{
    if(!isFirebaseAdmin(current())){sharedPanel.remove();const p=document.getElementById('adminRequests');if(p)p.hidden=false;return;}
    const parent=document.getElementById('adminRequests');
@@ -1094,6 +1231,7 @@ try {
    parent.hidden=true;
    const target=sharedPanel.querySelector('#raayaSharedAdminItems');
    target.replaceChildren();
+   sharedPanel.dataset.archiveLoadState=staffHistoryRead.archive;
    sharedPanel.hidden=false;
    for(const key of ['requests']){
      const rows=sharedCache.get(key)||[];
@@ -1101,9 +1239,10 @@ try {
      if(!rows.length){const p=document.createElement('p');p.textContent='لا توجد سجلات مشتركة';target.append(p);}
      for(const r of rows){
        if(key==='requests'&&hiddenRequestKeys.has(String(r.ownerUid)+'/'+String(r.sourceId)))continue;
-       const box=document.createElement('div');box.className='pill';box.dataset.sharedStatus=r.status||'قيد المراجعة';box.dataset.sharedVisit=r.raayaVisit?.state||'';box.dataset.sharedPayment=r.payment||'';
+       const box=document.createElement('div');box.className='pill';box.dataset.sharedStatus=r.status||'قيد المراجعة';const visitState=adminVisitState(r);box.dataset.sharedVisit=adminProgressStates.has(visitState)?(visitState==='active'?'active':visitState==='end_wait'||visitState==='finished'?'end_wait':'start_wait'):(r.raayaVisit?.state||'');box.dataset.sharedPayment=r.payment||'';
        const info=document.createElement('p');info.textContent=(r.name||r.client||'بدون اسم')+' — '+(r.city||'')+' | الحالة: '+(r.status||'غير محددة')+' | الخدمة: '+(typeof names!=='undefined'?(names[lang]?.[r.service]??r.service??''):(r.service??''));box.append(info);
        const details=document.createElement('p');details.textContent=['الموظف: '+(r.worker||'غير معيّن'),r.amount!=null?'المبلغ: '+r.amount+' شيكل':'',r.date||'',r.time||''].filter(Boolean).join(' • ');box.append(details);
+       if(r.employeeUid){const visitLine=document.createElement('p');visitLine.textContent='متابعة الزيارة: '+(adminVisitLabels[visitState]||visitState);box.append(visitLine);}
        const id=r.ownerUid&&r.sourceId?String(r.ownerUid)+'/'+String(r.sourceId):null;
        appendFeedback(box,r,true);
        if(key==='requests'&&id){
@@ -1118,22 +1257,34 @@ try {
              const owner=safeId(r.ownerUid),request=safeId(r.sourceId);
              if(owner!==r.ownerUid||request!==String(r.sourceId))throw Error('معرف الطلب غير صالح');
              const target=ref(db,'raayaAdminHiddenRequests/'+owner+'/'+request);
-             await set(target,{hidden:true,hiddenBy:u.uid,hiddenAt:Date.now()});
+             await window.raayaAuditAtomic(db,auth,u.uid,{['raayaAdminHiddenRequests/'+owner+'/'+request]:{hidden:true,hiddenBy:u.uid,hiddenAt:Date.now()}},'request_hidden',owner+'/'+request);
              sharedActionStatus('تم حفظ الإخفاء في Firebase.');
            }catch(e){sharedActionStatus('تعذر إخفاء الطلب: '+(e.code||e.message)+'؛ راجع قواعد Firebase');}
          };box.append(hide);
          const assign=document.createElement('button');assign.type='button';assign.textContent='تعيين موظف';assign.disabled=terminal(r)||!!(r.employeeUid||r.worker)||['قيد المراجعة','بانتظار موافقة الإدارة'].includes(r.status);assign.onclick=()=>updateShared(key,id,'assign');box.append(assign);
-         const replacement=document.createElement('button');replacement.type='button';replacement.textContent='استبدال الموظف';replacement.disabled=terminal(r)||!r.employeeUid||!!r.raayaVisit?.state||/قيد التنفيذ|بدأت|جارية/.test(r.status);replacement.onclick=()=>updateShared(key,id,'replace');box.append(replacement);
+         const replacement=document.createElement('button');replacement.type='button';replacement.textContent='استبدال الموظف';replacement.disabled=terminal(r)||!r.employeeUid||visitState!=='ready'||!!r.raayaVisit?.state||/قيد التنفيذ|بدأت|جارية/.test(r.status);replacement.onclick=()=>updateShared(key,id,'replace');box.append(replacement);
          const edit=document.createElement('button');edit.className='secondary';edit.textContent='تعديل البيانات';edit.disabled=terminal(r);edit.onclick=()=>updateShared(key,id,'edit');box.append(edit);
          { const del=document.createElement('button');del.className='raaya-reject';del.textContent='حذف الطلب بعد انتهاء الرعاية';del.disabled=!(r.status==='مكتملة'&&r.raayaVisit?.state==='completed');if(del.disabled)del.title='يتفعّل بعد اكتمال الرعاية';del.onclick=()=>updateShared(key,id,'delete');box.append(del); }
          if(r.employeeUid&&r.raayaVisit?.state==='completed'&&r.raayaVisit?.source==='confirmed-cloud-events'){const sync=document.createElement('button');sync.className='secondary';sync.textContent='مزامنة الساعات المعتمدة (Firebase)';sync.onclick=async()=>{sync.disabled=true;try{await syncApprovedVisitHours(r);}finally{sync.disabled=false;}};box.append(sync);}
-         if(r.employeeUid&&!terminal(r)){const check=document.createElement('button');check.type='button';check.className='secondary';check.textContent='فحص ربط الزيارة بالموظف';check.onclick=async()=>{check.disabled=true;const u=current();try{if(!isFirebaseAdmin(u))throw Error('يلزم دخول الإدارة');const live=(await get(ref(db,requestPath(r)))).val();if(!live||terminal(live)||live.employeeUid!==r.employeeUid||live.ownerUid!==r.ownerUid||String(live.sourceId)!==String(r.sourceId))throw Error('تغير الطلب؛ أعد فتحه');const uid=String(live.employeeUid),rid=String(live.sourceId);if(!uid||!rid||safeId(uid)!==uid||safeId(rid)!==rid)throw Error('معرّف غير صالح');const projection=ref(db,'raayaEmployeeAssignments/'+uid+'/'+rid);const existing=(await get(projection)).val();if(existing){if(existing.employeeUid!==uid||existing.ownerUid!==live.ownerUid||String(existing.requestId)!==rid)throw Error('سجل الإسناد غير مطابق؛ راجع الإدارة');alert('الزيارة محفوظة في حساب الموظف على Firebase. افتح التطبيق من الحساب نفسه الذي قدّم طلب التوظيف المقبول.');return;}const jobs=(await get(ref(db,'raayaShared/jobs/'+uid))).val()||{};if(!Object.values(jobs).some(j=>j&&j.ownerUid===uid&&['مقبول','مقبولة','accepted'].includes(String(j.status).trim())))throw Error('لا يوجد طلب توظيف مقبول لهذا الحساب');if(current()?.uid!==u.uid)throw Error('تغير حساب الإدارة');const latest=(await get(ref(db,requestPath(r)))).val();if(JSON.stringify(latest)!==JSON.stringify(live))throw Error('تغير الطلب؛ أعد الفحص');const result=await runTransaction(projection,old=>old===null?assignmentData(live):undefined,{applyLocally:false});alert(result.committed?'تم إصلاح سجل الإسناد في حساب الموظف.':'سجل الإسناد موجود بالفعل؛ أعد الفحص.');}catch(e){alert('تعذر فحص الإسناد: '+(e.code||e.message));}finally{check.disabled=false;}};box.append(check);}
+         if(r.employeeUid&&!terminal(r)){const check=document.createElement('button');check.type='button';check.className='secondary';check.textContent='فحص ربط الزيارة بالموظف';check.onclick=async()=>{check.disabled=true;const u=current();try{if(!isFirebaseAdmin(u))throw Error('يلزم دخول الإدارة');const live=(await get(ref(db,requestPath(r)))).val();if(!live||terminal(live)||live.employeeUid!==r.employeeUid||live.ownerUid!==r.ownerUid||String(live.sourceId)!==String(r.sourceId))throw Error('تغير الطلب؛ أعد فتحه');const uid=String(live.employeeUid),rid=String(live.sourceId);if(!uid||!rid||safeId(uid)!==uid||safeId(rid)!==rid)throw Error('معرّف غير صالح');const projection=ref(db,'raayaEmployeeAssignments/'+uid+'/'+rid);const existing=(await get(projection)).val();if(existing){if(existing.employeeUid!==uid||existing.ownerUid!==live.ownerUid||String(existing.requestId)!==rid)throw Error('سجل الإسناد غير مطابق؛ راجع الإدارة');alert('الزيارة محفوظة في حساب الموظف على Firebase. افتح التطبيق من الحساب نفسه الذي قدّم طلب التوظيف المقبول.');return;}const jobs=(await get(ref(db,'raayaShared/jobs/'+uid))).val()||{};if(!Object.values(jobs).some(j=>j&&j.ownerUid===uid&&['مقبول','مقبولة','accepted'].includes(String(j.status).trim())))throw Error('لا يوجد طلب توظيف مقبول لهذا الحساب');if(current()?.uid!==u.uid)throw Error('تغير حساب الإدارة');const latest=(await get(ref(db,requestPath(r)))).val();if(JSON.stringify(latest)!==JSON.stringify(live))throw Error('تغير الطلب؛ أعد الفحص');const result=await runTransaction(projection,old=>old===null?assignmentData(live):undefined,{applyLocally:false});if(result.committed)await window.raayaAuditAfter(db,auth,u.uid,'assignment_repaired',live.ownerUid+'/'+rid);alert(result.committed?'تم إصلاح سجل الإسناد في حساب الموظف.':'سجل الإسناد موجود بالفعل؛ أعد الفحص.');}catch(e){alert('تعذر فحص الإسناد: '+(e.code||e.message));}finally{check.disabled=false;}};box.append(check);}
          if(r.employeeUid){const verify=document.createElement('button');verify.className='secondary';verify.textContent='فحص واعتماد الزيارة المؤكدة (Firebase)';verify.onclick=async()=>{verify.disabled=true;try{await approveConfirmedVisit(r);}finally{verify.disabled=false;}};box.append(verify);}
        }
        target.append(box);
      }
    }
-   renderSharedJobs();renderSharedPayments();renderSettings();window.raayaApplySharedFilters?.();
+   if(staffHistoryRead.archive==='ready'&&sharedPanel.dataset.requestLoadState==='ready')for(const r of deletedRequestArchiveRows(staffArchive,sharedCache.get('requests'),hiddenRequestKeys)){
+     const box=document.createElement('div');box.className='pill';box.dataset.sharedStatus='مكتملة';box.dataset.sharedVisit='completed';box.dataset.sharedArchived='true';
+     const line=(tag,t)=>{const node=document.createElement(tag);node.textContent=t;box.append(node);};
+     line('b',(r.name||'طلب رعاية')+' — مؤرشف بعد الحذف');
+     line('p',['الموظف: '+(r.worker||'غير متوفر'),r.city||'',r.date||'',r.time||''].filter(Boolean).join(' • '));
+     const hours=Number(r.raayaVisit?.hours);if(r.raayaVisit?.hours!=null&&Number.isFinite(hours))line('p','ساعات الزيارة المحفوظة: '+hours);
+     if(r.service!=null&&r.service!=='')line('p','الخدمة: '+(typeof names!=='undefined'?(names[lang]?.[r.service]??r.service):r.service));
+     if(r.amount!=null&&Number.isFinite(Number(r.amount)))line('p','المبلغ: '+r.amount+' شيكل');
+     if(r.payment)line('p','الدفع: '+r.payment);
+     const archivedAt=Number(r.archivedAt);if(Number.isFinite(archivedAt)&&archivedAt>0)line('p','تاريخ الأرشفة: '+new Date(archivedAt).toLocaleString('ar-PS',{timeZone:'Asia/Hebron'}));
+     line('p','سجل للعرض فقط — لا يغيّر الساعات أو الرواتب.');target.append(box);
+   }
+   renderSharedJobs();renderSharedPayments();renderSettings();renderCloudEmployeeRecords();renderAdminVisitTracking();window.raayaApplySharedFilters?.();
  };
  function renderSharedJobs(){
    const anchor=document.getElementById('adminJobs');if(!anchor)return;
@@ -1148,10 +1299,10 @@ try {
      for(const r of unique.values()){const card=document.createElement('div');card.className='pill';const name=document.createElement('b');name.textContent=r.name||'بدون اسم';const details=document.createElement('p');details.textContent=[r.city,r.phone,'مقبول'].filter(Boolean).join(' — ');card.append(name,details);if(hasPhoneEnrollment(r)){const p=document.createElement('p');p.textContent='التفعيل داخل التطبيق — لا تُصدر كلمة مرور';card.append(p);}else card.append(legacyJobNote());accepted.append(card);}
      if(!unique.size){const empty=document.createElement('p');empty.textContent='لا توجد طلبات توظيف مقبولة.';accepted.append(empty);}
    }
-   for(const r of rows){const card=document.createElement('div');card.className='pill';card.dataset.sharedStatus=r.status||'قيد المراجعة';const info=document.createElement('p');info.textContent=[r.name,r.city,r.phone,r.status].filter(Boolean).join(' — ');card.append(info);if(hasPhoneEnrollment(r)){const match=document.createElement('p');match.textContent='معرّف مطابقة الحساب: '+r.ownerUid;card.append(match);}
+   for(const r of rows){const card=document.createElement('div');card.className='pill';card.dataset.sharedStatus=r.status||'قيد المراجعة';const info=document.createElement('p');info.textContent=[r.name,r.city,r.phone,r.status].filter(Boolean).join(' — ');card.append(info);appendJobDetails(card,r);if(hasPhoneEnrollment(r)){const match=document.createElement('p');match.textContent='معرّف مطابقة الحساب: '+r.ownerUid;card.append(match);}
      if(!r.status||r.status==='قيد المراجعة')for(const [label,next] of [['قبول طلب التوظيف','مقبول'],['رفض الطلب','مرفوض']]){const b=document.createElement('button');b.type='button';b.textContent=label;if(next==='مرفوض')b.className='raaya-reject';if(next==='مقبول'&&!hasPhoneEnrollment(r)){b.disabled=true;b.title='يلزم طلب جديد من حساب الموظف';card.append(legacyJobNote(),b);continue;}b.onclick=async()=>{if(!isFirebaseAdmin(current()))return;b.disabled=true;try{if(next==='مقبول'){
- const u=current(),path='raayaShared/jobs/'+r.ownerUid+'/'+r.sourceId;const old=(await get(ref(db,path))).val();if(!old||old.status!=='قيد المراجعة'||!hasPhoneEnrollment(old)||old.ownerUid!==r.ownerUid)throw Error('تغيرت حالة الطلب');if(!confirm('تحقق من هوية الموظف وأهليته ورقم هاتفه بصورة مستقلة، وطابق معرّف الحساب الظاهر في تطبيقه: '+r.ownerUid+'\nهل أكملت التحقق؟'))return;if(current()?.uid!==u.uid)throw Error('تغير حساب الإدارة');const at=Date.now();await update(ref(db),{[path+'/status']:'مقبول',[path+'/adminUpdatedAt']:at,['raayaEmployeeSettings/'+r.ownerUid+'/active']:true,['raayaEmployeeSettings/'+r.ownerUid+'/updatedAt']:at,['raayaEmployeeSettings/'+r.ownerUid+'/updatedBy']:u.uid});alert('تم اعتماد الحساب في Firebase. سيظهر إشعار التفعيل داخل التطبيق.');
- }else{const result=await runTransaction(ref(db,'raayaShared/jobs/'+r.ownerUid+'/'+r.sourceId),old=>old&&(!old.status||old.status==='قيد المراجعة')?{...old,status:next,adminUpdatedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)alert('لم يتم تعديل الطلب');}}catch(e){alert('تعذر حفظ القرار: '+(e.code||e.message))}finally{b.disabled=false}};card.append(b)}if(['مقبول','مقبولة','accepted'].includes(String(r.status||'').trim())&&!hasPhoneEnrollment(r))card.append(legacyJobNote());panel.append(card);
+ const u=current(),path='raayaShared/jobs/'+r.ownerUid+'/'+r.sourceId;const old=(await get(ref(db,path))).val();if(!old||old.status!=='قيد المراجعة'||!hasPhoneEnrollment(old)||old.ownerUid!==r.ownerUid||jobAttempt(old)!==jobAttempt(r))throw Error('تغيرت حالة الطلب؛ راجع الطلب مجدداً');if(!confirm('تحقق من هوية الموظف وأهليته ورقم هاتفه بصورة مستقلة، وطابق معرّف الحساب الظاهر في تطبيقه: '+r.ownerUid+'\nهل أكملت التحقق؟'))return;if(current()?.uid!==u.uid)throw Error('تغير حساب الإدارة');const at=Date.now();await window.raayaAuditAtomic(db,auth,u.uid,{[path+'/status']:'مقبول',[path+'/adminUpdatedAt']:at,[path+'/adminReviewedAttempt']:jobAttempt(old),['raayaEmployeeSettings/'+r.ownerUid+'/active']:true,['raayaEmployeeSettings/'+r.ownerUid+'/updatedAt']:at,['raayaEmployeeSettings/'+r.ownerUid+'/updatedBy']:u.uid},'job_approved',r.ownerUid+'/'+r.sourceId);alert('تم اعتماد الحساب في Firebase. سيظهر إشعار التفعيل داخل التطبيق.');
+ }else{const actor=current().uid;const result=await runTransaction(ref(db,'raayaShared/jobs/'+r.ownerUid+'/'+r.sourceId),old=>old&&(!old.status||old.status==='قيد المراجعة')&&jobAttempt(old)===jobAttempt(r)?{...old,status:next,adminUpdatedAt:Date.now(),adminReviewedAttempt:jobAttempt(old)}:undefined,{applyLocally:false});if(!result.committed)alert('لم يتم تعديل الطلب');else await window.raayaAuditAfter(db,auth,actor,'job_rejected',r.ownerUid+'/'+r.sourceId);}}catch(e){alert('تعذر حفظ القرار: '+(e.code||e.message))}finally{b.disabled=false}};card.append(b)}if(['مقبول','مقبولة','accepted'].includes(String(r.status||'').trim())&&!hasPhoneEnrollment(r))card.append(legacyJobNote());panel.append(card);
    }
  }
  function renderSharedPayments(){const anchor=document.getElementById('raayaPayments');if(!anchor)return;let panel=document.getElementById('raayaSharedPaymentsFeed');if(!panel){panel=document.createElement('div');panel.id='raayaSharedPaymentsFeed';anchor.after(panel);}panel.replaceChildren();for(const r of sharedCache.get('requests')||[]){if(!(Number(r.amount)>0)||['مرفوض','مرفوض من الإدارة'].includes(r.status))continue;const card=document.createElement('div');card.className='pill';card.textContent=[r.name,'المبلغ: '+r.amount+' شيكل',r.payment||'لم يتم الدفع',r.status].filter(Boolean).join(' — ');panel.append(card);}}
@@ -1313,11 +1464,15 @@ try {
    taskTimer=setInterval(refreshTasks,15000);
  };
  const beginShared=async(u)=>{
-   sharedUnsub.forEach(fn=>fn());sharedUnsub=[];sharedCache.clear();jobsLoadState='loading';hiddenRequestKeys.clear();sharedPanel.dataset.requestLoadState='loading';sharedPanel.remove();document.getElementById('raayaSharedJobsFeed')?.remove();document.getElementById('raayaSharedPaymentsFeed')?.remove();document.getElementById('raayaSharedAcceptedWorkers')?.remove();window.raayaAdminSharedRecords=undefined;
+   sharedUnsub.forEach(fn=>fn());sharedUnsub=[];sharedCache.clear();jobsLoadState='loading';hiddenRequestKeys.clear();sharedPanel.dataset.requestLoadState='loading';sharedPanel.remove();document.getElementById('raayaSharedJobsFeed')?.remove();document.getElementById('raayaSharedPaymentsFeed')?.remove();document.getElementById('raayaSharedAcceptedWorkers')?.remove();window.raayaAdminSharedRecords=undefined;adminVisitEvents={};adminVisitConfirmations={};adminVisitRead={events:'loading',confirmations:'loading'};staffArchive={};staffApproved={};staffHistoryRead={archive:'loading',approved:'loading'};renderCloudEmployeeRecords();renderAdminVisitTracking();
    if(!isFirebaseAdmin(u)){window.raayaApplySharedFilters?.();return;}
    renderShared();
-   try{await u.getIdTokenResult();}catch(e){if(current()?.uid===u.uid){sharedPanel.dataset.requestLoadState='error';jobsLoadState='error';renderSharedJobs();sharedActionStatus('تعذر التحقق من حساب الإدارة');window.raayaApplySharedFilters?.();}return;}
+   try{await u.getIdTokenResult();}catch(e){if(current()?.uid===u.uid){sharedPanel.dataset.requestLoadState='error';jobsLoadState='error';renderSharedJobs();renderSettings();renderAdminVisitTracking();sharedActionStatus('تعذر التحقق من حساب الإدارة');window.raayaApplySharedFilters?.();}return;}
    if(current()?.uid!==u.uid || !isFirebaseAdmin(u))return;
+   for(const [key,path] of [['events','raayaVisitEventProposals'],['confirmations','raayaOwnerVisitConfirmations']]){
+     sharedUnsub.push(onValue(ref(db,path),snap=>{if(current()?.uid!==u.uid||!isFirebaseAdmin(current()))return;if(key==='events')adminVisitEvents=snap.val()||{};else adminVisitConfirmations=snap.val()||{};adminVisitRead[key]='ready';renderShared();},()=>{if(current()?.uid!==u.uid)return;if(key==='events')adminVisitEvents={};else adminVisitConfirmations={};adminVisitRead[key]='error';renderShared();}));
+   }
+   for(const [key,path] of [['archive','raayaEmployeeVisitArchive'],['approved','raayaApprovedVisitHours']])sharedUnsub.push(onValue(ref(db,path),snap=>{if(current()?.uid!==u.uid||!isFirebaseAdmin(current()))return;if(key==='archive')staffArchive=snap.val()||{};else staffApproved=snap.val()||{};staffHistoryRead[key]='ready';if(key==='archive')renderShared();else renderCloudEmployeeRecords();},()=>{if(current()?.uid!==u.uid)return;if(key==='archive')staffArchive={};else staffApproved={};staffHistoryRead[key]='error';if(key==='archive')renderShared();else renderCloudEmployeeRecords();}));
    sharedUnsub.push(onValue(ref(db,'raayaAdminHiddenRequests'),snap=>{
      if(current()?.uid!==u.uid)return;
      hiddenRequestKeys=new Set();for(const [owner,items] of Object.entries(snap.val()||{}))for(const [request,flag] of Object.entries(items||{}))if(flag?.hidden===true)hiddenRequestKeys.add(owner+'/'+request);
@@ -1333,7 +1488,7 @@ try {
        renderShared();
        // Shared records are exposed separately to avoid overwriting the user's local records.
        say('بيانات الإدارة المشتركة: '+records.length+' سجل في '+key);
-     },e=>{if(current()?.uid!==u.uid)return;sharedActionStatus('تعذّر تحميل طلبات '+(key==='requests'?'الرعاية':'التوظيف')+' من الخادم. يرجى فحص صلاحيات الإدارة والاتصال.');if(key==='requests'){sharedPanel.dataset.requestLoadState='error';window.raayaApplySharedFilters?.();}else if(key==='jobs'){jobsLoadState='error';sharedCache.delete('jobs');renderSharedJobs();window.raayaApplySharedFilters?.();}say('تعذر قراءة بيانات الإدارة المشتركة: '+(e.code||e.message));});
+     },e=>{if(current()?.uid!==u.uid)return;sharedActionStatus('تعذّر تحميل طلبات '+(key==='requests'?'الرعاية':'التوظيف')+' من الخادم. يرجى فحص صلاحيات الإدارة والاتصال.');if(key==='requests'){sharedPanel.dataset.requestLoadState='error';renderCloudEmployeeRecords();renderAdminVisitTracking();window.raayaApplySharedFilters?.();}else if(key==='jobs'){jobsLoadState='error';sharedCache.delete('jobs');renderSharedJobs();renderSettings();renderCloudEmployeeRecords();window.raayaApplySharedFilters?.();}say('تعذر قراءة بيانات الإدارة المشتركة: '+(e.code||e.message));});
      sharedUnsub.push(off);
    }
    renderShared();
@@ -1444,7 +1599,8 @@ try {
      target.append(line);
    }
    if(![...groups.values()].some(g=>g.month===selected))target.textContent='لا توجد ساعات سحابية معتمدة في الشهر المختار.';
-   hoursLedgerPanel.querySelector('[data-hours-total]').textContent='كشف '+selected+': '+allHours.toFixed(2)+' ساعة ('+allVisits+' زيارة)؛ مستحق تقديري للأسعار المحفوظة: '+allAmount.toFixed(2)+' شيكل. السجل السحابي منفصل عن المحلي، ولا يجمعهما التطبيق منعاً للازدواج. لا اعتماد راتب أو صرف.';
+   const manual=isAdmin?null:window.raayaStaffHoursData;const mh=Array.isArray(manual)?manual.filter(r=>r.status==='معتمدة'&&String(r.date).slice(0,7)===selected).reduce((t,r)=>t+(Number(r.hours??r.h)||0),0):0;
+   hoursLedgerPanel.querySelector('[data-hours-total]').textContent='كشف '+selected+': '+allHours.toFixed(2)+' ساعة زيارة ('+allVisits+' زيارة)؛ '+(isAdmin?'الساعات اليدوية في قسم ساعات العمل. ':Array.isArray(manual)?'الساعات اليدوية المعتمدة: '+mh.toFixed(2)+' ساعة. ':'تعذر قراءة الساعات اليدوية. ')+'يُجمع المصدران عند اعتماد الراتب بعد مراجعة التكرار. تقدير الزيارات فقط: '+allAmount.toFixed(2)+' شيكل؛ لا صرف تلقائي.';
  };
  const beginHoursLedger=async(u)=>{
    stopHoursLedger();if(!u)return;
@@ -1471,6 +1627,107 @@ try {
  const cloudAction=(host,label,fn)=>{const b=mk('button',label);b.type='button';b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){alert('لم يتم تأكيد الحفظ في Firebase: '+(e.code||e.message));}finally{b.disabled=false;}};host.append(b);return b;};
  const cloudAdmin=()=>{const u=current();if(!isFirebaseAdmin(u))throw Error('للإدارة فقط');return u;};
  const acceptedCloud=()=>{const map=new Map();for(const j of sharedCache.get('jobs')||[]){if(j.ownerUid&&['مقبول','مقبولة','accepted'].includes(String(j.status).trim())&&(!map.has(j.ownerUid)||hasPhoneEnrollment(j)))map.set(j.ownerUid,j);}return [...map.values()];};
+ // Management includes existing settings even if their accepted application was archived.
+ function employeeManagementRows(accepted,settings,requests){
+   const rows=new Map(),names=new Map();
+   for(const r of requests||[]){if(!r?.employeeUid||typeof r.worker!=='string'||!r.worker.trim())continue;const set=names.get(r.employeeUid)||new Set();set.add(r.worker.trim());names.set(r.employeeUid,set);}
+   for(const j of accepted||[]){if(!j?.ownerUid)continue;rows.set(j.ownerUid,{...j,acceptedApplication:true});}
+   for(const [uid,setting] of Object.entries(settings||{})){if(!uid||!setting||typeof setting!=='object'||Array.isArray(setting))continue;if(!rows.has(uid))rows.set(uid,{ownerUid:uid,acceptedApplication:false});}
+   return [...rows.values()].map(j=>{const set=names.get(j.ownerUid);const name=typeof j.name==='string'&&j.name.trim()?j.name.trim():set?.size===1?[...set][0]:'';return {...j,name};});
+ }
+ // Payroll reconciliation: immutable visit ids, explicit manual overlap decisions.
+ function payrollDates(r){
+   const start=Date.parse(r.startedAt),end=Date.parse(r.endedAt);if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start||end-start>86400000)throw Error('توقيت زيارة معتمدة غير صالح');
+   const days=new Set(),fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Hebron',year:'numeric',month:'2-digit',day:'2-digit'});
+   for(const t of [start,end-1]){days.add(new Date(t).toISOString().slice(0,10));const parts=Object.fromEntries(fmt.formatToParts(new Date(t)).map(p=>[p.type,p.value]));days.add(parts.year+'-'+parts.month+'-'+parts.day);}
+   return days;
+ }
+ function payrollInputs(uid,month,visits,manual){
+   const confirmed=[],approved=[],seen=new Set(),visitDays=new Set(),manualDayCounts=new Map();
+   const validHours=r=>Number.isFinite(Number(r.hours??r.h))&&Number(r.hours??r.h)>0&&Number(r.hours??r.h)<=24;
+   for(const [id,r] of Object.entries(visits||{})){
+     if(!r||r.employeeUid!==uid||r.source!=='confirmed-cloud-events'||!r.ownerUid||!r.requestId)throw Error('يوجد سجل زيارة غير صالح؛ راجعه قبل اعتماد الراتب');
+     const days=payrollDates(r),key=r.ownerUid+'/'+r.requestId;
+     if(seen.has(key))throw Error('يوجد سجل زيارة مكرر؛ راجع Firebase');seen.add(key);
+     if(!validHours(r))throw Error('ساعات زيارة غير صالحة');
+     for(const d of days)visitDays.add(d);
+     if(r.month===month)confirmed.push({...r,id});
+   }
+   for(const [id,r] of Object.entries(manual||{})){
+     if(!r||r.status!=='معتمدة'||String(r.date).slice(0,7)!==month)continue;
+     if(r.employeeUid!==uid||!validHours(r)||!/^\d{4}-\d{2}-\d{2}$/.test(r.date))throw Error('سجل ساعات يدوية غير صالح');
+     approved.push({...r,id});manualDayCounts.set(r.date,(manualDayCounts.get(r.date)||0)+1);
+   }
+   return {confirmed,approved,conflicts:approved.filter(r=>visitDays.has(r.date)||manualDayCounts.get(r.date)>1)};
+ }
+ function payrollTotals(inputs,decisions){
+   const excluded=[],included=[],conflicts=new Set(inputs.conflicts.map(r=>r.id));
+   for(const r of inputs.approved){if(conflicts.has(r.id)){if(!['include','exclude'].includes(decisions[r.id]))throw Error('يلزم مراجعة الساعات المحتمل تكرارها');if(decisions[r.id]==='exclude'){excluded.push(r.id);continue;}}included.push(r);}
+   const sum=rows=>rows.reduce((t,r)=>t+Number(r.hours??r.h),0);
+   return {vh:sum(inputs.confirmed),mh:sum(included),visitIds:inputs.confirmed.map(r=>r.id),manualIds:included.map(r=>r.id),excludedManualIds:excluded};
+ }
+ // Read-only cloud work-hours and payroll history. The payroll approval code remains authoritative.
+ function historyRows(data,month){
+   const {jobs={},settings={},visits={},manual={},salaries={}}=data;
+   const ids=new Set([...Object.keys(settings),...Object.keys(visits),...Object.keys(manual),...Object.keys(salaries)]);
+   const names=new Map();
+   for(const [uid,records] of Object.entries(jobs)){
+     const accepted=Object.values(records||{}).filter(j=>j?.ownerUid===uid&&['مقبول','مقبولة','accepted'].includes(j.status));
+     if(!accepted.length)continue;ids.add(uid);
+     const activation=accepted.filter(j=>j.activationMode==='phone_password'&&j.sourceId==='activation');
+     const unique=[...new Set((activation.length?activation:accepted).map(j=>String(j.name||'').trim()).filter(Boolean))];
+     if(unique.length===1)names.set(uid,unique[0]);
+   }
+   return [...ids].map(uid=>{
+     const saved=salaries[uid]?.[month]||null;
+     const name=String(saved?.employeeName||saved?.name||names.get(uid)||'').trim()||'الاسم غير متاح';
+     const row={uid,name,month,saved,rate:Number(settings[uid]?.rate),pending:0,rejected:0};
+     for(const r of Object.values(manual[uid]||{}))if(String(r?.date||'').slice(0,7)===month){if(r.status==='مرفوضة')row.rejected++;else if(r.status!=='معتمدة')row.pending++;}
+     try{
+       const inputs=payrollInputs(uid,month,visits[uid],manual[uid]);
+       row.visitHours=inputs.confirmed.reduce((s,r)=>s+Number(r.hours??r.h),0);
+       row.manualHours=inputs.approved.reduce((s,r)=>s+Number(r.hours??r.h),0);
+       row.conflicts=inputs.conflicts.length;
+       if(!row.conflicts&&!saved){const t=payrollTotals(inputs,{});row.hours=Math.round((t.vh+t.mh)*10000)/10000;if(Number.isFinite(row.rate)&&row.rate>0)row.amount=Math.round(row.hours*row.rate*100)/100;}
+       if(saved){const v=new Set(saved.visitIds||[]),m=new Set([...(saved.manualIds||[]),...(saved.excludedManualIds||[])]);row.unlisted=Array.isArray(saved.visitIds)&&Array.isArray(saved.manualIds)?inputs.confirmed.filter(r=>!v.has(r.id)).length+inputs.approved.filter(r=>!m.has(r.id)).length:null;}
+     }catch(e){row.error=e.message;}
+     return row;
+   }).sort((a,b)=>a.name.localeCompare(b.name,'ar')||a.uid.localeCompare(b.uid));
+ }
+ let historyStops=[],historyPanel=null,historyButton=null,historyEpoch=0;
+ function beginPayrollHistory(u){
+   const epoch=++historyEpoch;historyStops.forEach(f=>f());historyStops=[];historyPanel?.remove();historyButton?.remove();historyPanel=historyButton=null;
+   if(!isFirebaseAdmin(u))return;
+   const slot=document.querySelector('[data-final-admin-slot="visits"]');if(!slot)return;
+   const live=()=>epoch===historyEpoch&&current()?.uid===u.uid&&isFirebaseAdmin(current());
+   const b=mk('button','سجل ساعات العمل والرواتب');b.type='button';b.id='raayaCloudPayrollHistoryToggle';b.setAttribute('aria-expanded','false');
+   const panel=mk('section');panel.id='raayaCloudPayrollHistory';panel.className='pill';panel.hidden=true;panel.style.display='none';
+   const monthLabel=mk('label','الشهر: '),monthInput=mk('input');monthInput.type='month';const now=new Date();monthInput.value=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0');monthLabel.append(monthInput);
+   const status=mk('p','جاري تحميل السجل من Firebase…');status.setAttribute('role','status');const rows=mk('div');
+   panel.append(mk('h3','سجل ساعات العمل والرواتب'),monthLabel,mk('p','عرض فقط. الراتب المعتمد يعرض القيم المحفوظة وقت الاعتماد؛ الساعات الحالية لا تُضاف إليه تلقائياً.'),status,rows);slot.append(b,panel);historyPanel=panel;historyButton=b;
+   const paths={jobs:'raayaShared/jobs',settings:'raayaEmployeeSettings',visits:'raayaApprovedVisitHours',manual:'raayaSubmittedHours',salaries:'raayaMonthlySalaries'};
+   const data={},ready=new Set(),errors=new Set();
+   const fmt=n=>n!==null&&n!==undefined&&n!==''&&Number.isFinite(Number(n))?Number(n).toFixed(2):'غير متاح';
+   const draw=()=>{
+     if(!live()||panel.hidden)return;rows.replaceChildren();
+     if(errors.size){status.textContent='تعذر قراءة بعض بيانات السجل من Firebase. تحقق من الاتصال والصلاحيات.';return;}
+     if(ready.size!==Object.keys(paths).length){status.textContent='جاري تحميل السجل من Firebase…';return;}
+     if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthInput.value)){status.textContent='اختر شهراً صالحاً.';return;}
+     const list=historyRows(data,monthInput.value);status.textContent=list.length?'السجل للشهر '+monthInput.value:'لا توجد سجلات موظفين في Firebase.';
+     for(const r of list){
+       const item=mk('div');item.className='pill';item.append(mk('b',r.name),mk('p','الشهر: '+r.month));
+       if(r.name==='الاسم غير متاح')item.append(mk('p','معرّف الحساب للمراجعة: '+r.uid));
+       if(r.saved){const s=r.saved;item.append(mk('p','الساعات في الراتب المعتمد: '+fmt(s.hours)+' ساعة | أجر الساعة عند الاعتماد: '+fmt(s.rate)+' شيكل'),mk('p','إجمالي الراتب المسجل: '+fmt(s.amount)+' شيكل | الحالة: '+(s.status||'غير متاحة')));if(s.transferDate)item.append(mk('p','تاريخ التحويل المسجل: '+s.transferDate));if(r.unlisted>0)item.append(mk('p','توجد '+r.unlisted+' سجلات ساعات حالية غير مدرجة في الراتب المحفوظ؛ راجعها دون إعادة اعتماد الراتب.'));if(r.unlisted===null)item.append(mk('p','سجل راتب قديم؛ لا تتوفر معرّفات كل الساعات المحتسبة للمقارنة.'));}
+       if(r.error)item.append(mk('p','تعذر التحقق من الساعات: '+r.error));
+       else{item.append(mk('p','ساعات الزيارات المعتمدة الحالية: '+fmt(r.visitHours)+' | الساعات اليدوية المعتمدة الحالية قبل مراجعة التكرار: '+fmt(r.manualHours)));
+         if(!r.saved){item.append(mk('p','أجر الساعة الحالي: '+fmt(r.rate)+' شيكل | الحالة: لم يعتمد راتب لهذا الشهر'));if(r.conflicts)item.append(mk('p','يلزم مراجعة '+r.conflicts+' سجلات ساعات محتمل تكرارها في قسم الرواتب؛ لا يُعرض إجمالي قبل المراجعة.'));else item.append(mk('p','إجمالي الساعات الحالية: '+fmt(r.hours)+' | الراتب التقديري غير المعتمد: '+fmt(r.amount)+' شيكل'));}}
+       item.append(mk('p','طلبات الساعات اليدوية قيد المراجعة: '+r.pending+' | المرفوضة: '+r.rejected));rows.append(item);
+     }
+   };
+   monthInput.onchange=draw;b.onclick=()=>{if(!live())return;panel.hidden=!panel.hidden;panel.style.display=panel.hidden?'none':'block';b.setAttribute('aria-expanded',String(!panel.hidden));if(!panel.hidden)draw();};
+   for(const [key,path] of Object.entries(paths))historyStops.push(onValue(ref(db,path),snap=>{if(!live())return;data[key]=snap.val()||{};errors.delete(key);ready.add(key);draw();},()=>{if(!live())return;errors.add(key);ready.delete(key);draw();}));
+ }
+ onAuthStateChanged(auth,beginPayrollHistory);
  const settingsHost=mk('div');settingsHost.id='raayaCloudEmployeeSettings';
  const salaryHost=mk('div');salaryHost.id='raayaCloudSalaryApproval';
  function renderSettings(){
@@ -1481,24 +1738,45 @@ try {
    if(!salarySlot.contains(salaryHost))salarySlot.append(salaryHost);
    settingsHost.replaceChildren(mk('h3','إدارة الموظفين عبر Firebase'));salaryHost.replaceChildren(mk('h3','تحديد أجر الساعة واعتماد الراتب'));
    if(!employeeSettingsReady){for(const h of [settingsHost,salaryHost])h.append(mk('p','لم يتم تحميل إعدادات الموظفين من Firebase. تحقق من الصلاحيات.'));return;}
-   const rows=acceptedCloud();if(!rows.length){for(const h of [settingsHost,salaryHost])h.append(mk('p','لا يوجد موظفون مقبولون في السجل السحابي.'));return;}
+   const accepted=jobsLoadState==='ready'?acceptedCloud():[];
+   if(jobsLoadState!=='ready'){const msg=jobsLoadState==='error'?'تعذر قراءة طلبات التوظيف؛ إعادة التفعيل واعتماد الراتب من هذه القائمة غير متاحين حتى استعادة الاتصال.':'جاري تحميل طلبات التوظيف؛ قد تكون القائمة ناقصة.';for(const h of [settingsHost,salaryHost])h.append(mk('p',msg));}
+   const rows=employeeManagementRows(accepted,employeeSettings,sharedCache.get('requests'));
+   if(!rows.length){settingsHost.append(mk('p','لا توجد إعدادات موظفين أو طلبات مقبولة متاحة.'));}
+   if(!accepted.length)salaryHost.append(mk('p','لا توجد طلبات توظيف مقبولة متاحة لاعتماد الراتب.'));
+
    for(const j of rows){const uid=j.ownerUid,setting=employeeSettings[uid]||{},active=setting.active===true;
-     const emp=mk('div');emp.className='pill';emp.append(mk('p',j.name+' — '+(active?'موظف فعّال':'موظف سابق')));settingsHost.append(emp);
-     cloudAction(emp,active?'إنهاء عمل الموظف':'إعادة تفعيل الموظف',async()=>{const u=cloudAdmin();if(!active&&!hasPhoneEnrollment(j))throw Error('يلزم طلب تفعيل جديد من الموظف');if(!confirm(active?'تأكيد إنهاء العمل؟ لن تُحذف سجلاته.':'هل تحققت مستقلاً من هوية الموظف ورقم هاتفه وطابقت معرّف حسابه؟ '+uid))return;await update(ref(db,'raayaEmployeeSettings/'+uid),{active:!active,updatedBy:u.uid,updatedAt:Date.now()});alert('تم حفظ حالة الموظف في Firebase.');});
-     const row=mk('div');row.className='pill';row.append(mk('b',j.name));salaryHost.append(row);
+     const emp=mk('div');emp.className='pill';const displayName=j.name||'اسم الموظف غير متاح';
+     emp.append(mk('p',displayName+' — '+(active?'موظف فعّال':setting.active===false?'موظف غير فعّال':'حالة التفعيل غير محددة')));settingsHost.append(emp);
+     if(!j.name||!j.acceptedApplication)emp.append(mk('p','معرّف الحساب للمراجعة: '+uid));
+     if(!j.acceptedApplication)emp.append(mk('p','سجل إعدادات موجود؛ لا يوجد طلب توظيف مقبول متاح لهذا الحساب.'));
+
+     const toggle=cloudAction(emp,active?'إنهاء عمل الموظف':'إعادة تفعيل الموظف',async()=>{const u=cloudAdmin();const latestSetting=(await get(ref(db,'raayaEmployeeSettings/'+uid))).val()||{};if((latestSetting.active===true)!==active)throw Error('تغيرت حالة الموظف؛ أعد فتح القائمة');if(!active){if(!j.acceptedApplication||!hasPhoneEnrollment(j)||jobsLoadState!=='ready')throw Error('يلزم طلب تفعيل موثق ومقبول من الموظف');const liveJob=(await get(ref(db,'raayaShared/jobs/'+uid+'/activation'))).val();if(!hasPhoneEnrollment(liveJob)||liveJob.ownerUid!==uid||!['مقبول','مقبولة','accepted'].includes(String(liveJob.status||'').trim()))throw Error('يلزم طلب تفعيل موثق ومقبول من الموظف');}if(current()?.uid!==u.uid)throw Error('تغير حساب الإدارة');if(!confirm(active?'تأكيد إنهاء العمل؟ لن تُحذف سجلاته.':'هل تحققت مستقلاً من هوية الموظف ورقم هاتفه وطابقت معرّف حسابه؟ '+uid))return;await window.raayaAuditAtomic(db,auth,u.uid,{['raayaEmployeeSettings/'+uid+'/active']:!active,['raayaEmployeeSettings/'+uid+'/updatedBy']:u.uid,['raayaEmployeeSettings/'+uid+'/updatedAt']:Date.now()},active?'employee_disabled':'employee_enabled',uid);alert('تم حفظ حالة الموظف في Firebase.');});
+     if(!active&&(!j.acceptedApplication||!hasPhoneEnrollment(j)||jobsLoadState!=='ready')){toggle.disabled=true;emp.append(mk('p','إعادة التفعيل تتطلب طلب توظيف موثقاً ومقبولاً لهذا الحساب.'));}
      const rate=mk('input');rate.type='number';rate.min='0.01';rate.step='0.01';rate.placeholder='أجر الساعة بالشيكل';rate.value=setting.rate??'';emp.append(rate);
-     cloudAction(emp,'حفظ سعر الساعة',async()=>{const u=cloudAdmin(),n=Number(rate.value);if(!Number.isFinite(n)||n<=0||n>10000)throw Error('أدخل أجراً موجباً صالحاً');await update(ref(db,'raayaEmployeeSettings/'+uid),{rate:n,updatedBy:u.uid,updatedAt:Date.now()});alert('تم حفظ سعر الساعة في Firebase.');});
-     cloudAction(row,'اعتماد الراتب',async()=>{const u=cloudAdmin(),month=document.getElementById('salaryMonth')?.value||new Date().toISOString().slice(0,7);if(!/^\d{4}-\d{2}$/.test(month))throw Error('اختر الشهر');
-       const [settings,visits,manual]=await Promise.all([get(ref(db,'raayaEmployeeSettings/'+uid)),get(ref(db,'raayaApprovedVisitHours/'+uid)),get(ref(db,'raayaSubmittedHours/'+uid))]);
+     cloudAction(emp,'حفظ سعر الساعة',async()=>{const u=cloudAdmin(),n=Number(rate.value);if(!Number.isFinite(n)||n<=0||n>10000)throw Error('أدخل أجراً موجباً صالحاً');await window.raayaAuditAtomic(db,auth,u.uid,{['raayaEmployeeSettings/'+uid+'/rate']:n,['raayaEmployeeSettings/'+uid+'/updatedBy']:u.uid,['raayaEmployeeSettings/'+uid+'/updatedAt']:Date.now()},'rate_saved',uid);alert('تم حفظ سعر الساعة في Firebase.');});
+     if(!j.acceptedApplication)continue;
+     const row=mk('div');row.className='pill';row.append(mk('b',displayName));salaryHost.append(row);
+     cloudAction(row,'اعتماد الراتب',async()=>{const u=cloudAdmin(),month=document.getElementById('salaryMonth')?.value||new Date().toISOString().slice(0,7);if(!j.name)throw Error('اسم الموظف غير متاح؛ راجع طلب التوظيف أولاً');if(!/^\d{4}-\d{2}$/.test(month))throw Error('اختر الشهر');
+       // Recover completed visits that have not yet reached the immutable ledger.
+       const requests=(await get(ref(db,'raayaShared/requests'))).val()||{};
+       for(const records of Object.values(requests))for(const r of Object.values(records||{})){
+         if(r?.employeeUid===uid&&r.status==='مكتملة'&&r.raayaVisit?.state==='completed'&&r.raayaVisit?.source==='confirmed-cloud-events'){
+           const days=payrollDates(r.raayaVisit);
+           if([...days].some(d=>d.slice(0,7)===month)&&!await syncApprovedVisitHours(r))throw Error('تعذر التحقق من ساعات زيارة مكتملة؛ أعد المزامنة');
+         }
+       }
+       const readPayroll=()=>Promise.all([get(ref(db,'raayaEmployeeSettings/'+uid)),get(ref(db,'raayaApprovedVisitHours/'+uid)),get(ref(db,'raayaSubmittedHours/'+uid))]);
+       const snapshots=await readPayroll();const [settings,visits,manual]=snapshots;
        const hourly=Number(settings.val()?.rate);if(!Number.isFinite(hourly)||hourly<=0)throw Error('احفظ أجر الساعة أولاً');
-       const sum=rows=>rows.reduce((total,r)=>total+(Number.isFinite(Number(r.hours??r.h))&&Number(r.hours??r.h)>0?Number(r.hours??r.h):0),0);
-       const seen=new Set(),confirmed=Object.values(visits.val()||{}).filter(r=>{if(!r||r.employeeUid!==uid||r.month!==month||r.source!=='confirmed-cloud-events'||!r.ownerUid||!r.requestId)return false;const k=r.ownerUid+'/'+r.requestId;if(seen.has(k))return false;seen.add(k);return true;});
-       const approved=Object.values(manual.val()||{}).filter(r=>r&&r.employeeUid===uid&&r.status==='معتمدة'&&String(r.date).slice(0,7)===month);
-       const vh=sum(confirmed),mh=sum(approved);if(vh&&mh)throw Error('يوجد مصدران للساعات في الشهر نفسه. يلزم مطابقة الساعات لمنع احتساب الزيارة مرتين قبل اعتماد الراتب.');
-       const hours=vh||mh;if(!hours)throw Error('لا توجد ساعات معتمدة للشهر المختار');const amount=Math.round(hours*hourly*100)/100;
-       if(!confirm('اعتماد راتب '+j.name+' للشهر '+month+' بمبلغ '+amount+' شيكل؟ هذا تسجيل فقط ولا يحوّل أموالاً.'))return;
-       if(current()?.uid!==u.uid)throw Error('تغيّر الحساب');const result=await runTransaction(ref(db,'raayaMonthlySalaries/'+uid+'/'+month),old=>old?undefined:{employeeUid:uid,employeeName:j.name,month,hours,rate:hourly,amount,status:'معتمد',hoursSource:vh?'confirmed-cloud-events':'approved-manual',approvedBy:u.uid,approvedAt:Date.now()},{applyLocally:false});
-       if(!result.committed)throw Error('يوجد راتب معتمد مسبقاً لهذا الشهر؛ لن يتم استبداله');alert('تم اعتماد الراتب في Firebase.');
+       const inputs=payrollInputs(uid,month,visits.val(),manual.val()),decisions={};
+       for(const r of inputs.conflicts){const choice=prompt('ساعات يدوية قد تتكرر مع زيارة أو سجل يدوي آخر: '+r.date+' — '+Number(r.hours??r.h)+' ساعة (السجل '+r.id+'). بعد مطابقة السجلات، اكتب 1 إذا كانت عملاً إضافياً منفصلاً وغير مكرر، أو 2 إذا كانت مكررة بالكامل وتريد استبعادها من هذا الراتب. للتداخل الجزئي أو عند الشك ألغِ العملية وراجع الساعات.');if(choice===null)return;if(!['1','2'].includes(choice.trim()))throw Error('لم يتم تحديد قرار مراجعة صالح');decisions[r.id]=choice.trim()==='1'?'include':'exclude';}
+       const {vh,mh,visitIds,manualIds,excludedManualIds}=payrollTotals(inputs,decisions);
+       const hours=Math.round((vh+mh)*10000)/10000;if(!hours)throw Error('لا توجد ساعات معتمدة للشهر المختار');const amount=Math.round(hours*hourly*100)/100;
+       if(!confirm('اعتماد راتب '+j.name+' للشهر '+month+'؟ ساعات الزيارات: '+vh.toFixed(2)+'، اليدوية غير المكررة: '+mh.toFixed(2)+'، السجلات اليدوية المستبعدة: '+excludedManualIds.length+'، الإجمالي: '+hours.toFixed(2)+' ساعة، المبلغ: '+amount+' شيكل. هذا تسجيل فقط ولا يحوّل أموالاً.'))return;
+       if(current()?.uid!==u.uid)throw Error('تغيّر الحساب');
+       const latest=await readPayroll();if(latest.some((snap,i)=>JSON.stringify(snap.val())!==JSON.stringify(snapshots[i].val())))throw Error('تغيرت الساعات أو الأجر أثناء المراجعة؛ أعد المحاولة');
+       const result=await runTransaction(ref(db,'raayaMonthlySalaries/'+uid+'/'+month),old=>old?undefined:{employeeUid:uid,employeeName:j.name,month,hours,rate:hourly,amount,status:'معتمد',hoursSource:vh&&mh?'reconciled-mixed':vh?'confirmed-cloud-events':'approved-manual',visitIds,manualIds,excludedManualIds,manualReviewDecisions:decisions,visitHours:vh,manualHours:mh,approvedBy:u.uid,approvedAt:Date.now()},{applyLocally:false});
+       if(!result.committed)throw Error('يوجد راتب معتمد مسبقاً لهذا الشهر؛ لن يتم استبداله');await window.raayaAuditAfter(db,auth,u.uid,'salary_approved',uid+'/'+month);alert('تم اعتماد الراتب في Firebase.');
      });
    }
  }
@@ -1507,13 +1785,13 @@ try {
    if(!feedbackReady){box.append(mk('p','التقييم وطلب الاستبدال: بانتظار بيانات Firebase.'));return;}
    if(f.rating)box.append(mk('p','التقييم: '+f.rating.stars+' / 5 — '+(f.rating.notes||'')));
    if(f.replacement)box.append(mk('p','طلب الاستبدال: '+({pending:'قيد المراجعة',approved:'مقبول',declined:'مرفوض'}[f.replacement.status]||'')+' — '+(f.replacement.reason||'')));
-   if(admin){if(f.replacement?.status==='pending')cloudAction(box,'رفض طلب الاستبدال',async()=>{const u=cloudAdmin();const result=await runTransaction(ref(db,path+'/replacement'),old=>old?.status==='pending'?{...old,status:'declined',reviewedBy:u.uid,reviewedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)throw Error('تغير الطلب');alert('تم حفظ الرفض في Firebase.');});return;}
+   if(admin){if(f.replacement?.status==='pending')cloudAction(box,'رفض طلب الاستبدال',async()=>{const u=cloudAdmin();const result=await runTransaction(ref(db,path+'/replacement'),old=>old?.status==='pending'?{...old,status:'declined',reviewedBy:u.uid,reviewedAt:Date.now()}:undefined,{applyLocally:false});if(!result.committed)throw Error('تغير الطلب');await window.raayaAuditAfter(db,auth,u.uid,'replacement_rejected',r.ownerUid+'/'+r.sourceId);alert('تم حفظ الرفض في Firebase.');});return;}
    if(current()?.uid!==r.ownerUid)return;
    if(r.worker&&r.employeeUid&&!terminal(r)&&!r.raayaVisit?.state&&!f.replacement)cloudAction(box,'طلب استبدال الموظف',async()=>{const reason=prompt('سبب الاستبدال');if(!reason?.trim())return;const result=await runTransaction(ref(db,path+'/replacement'),old=>old?undefined:{status:'pending',reason:reason.trim().slice(0,500),employeeUid:r.employeeUid,requestedAt:Date.now()},{applyLocally:false});if(!result.committed)throw Error('يوجد طلب استبدال سابق');alert('تم إرسال الطلب إلى الإدارة عبر Firebase.');});
    if(r.employeeUid&&r.raayaVisit?.state==='completed'&&!f.rating)cloudAction(box,'تقييم الموظف',async()=>{const raw=prompt('التقييم من 1 إلى 5');if(raw===null)return;const stars=Number(raw);if(!Number.isInteger(stars)||stars<1||stars>5)throw Error('اختر رقماً من 1 إلى 5');const notes=prompt('ملاحظات (اختياري)','');if(notes===null)return;const result=await runTransaction(ref(db,path+'/rating'),old=>old?undefined:{stars,notes:notes.trim().slice(0,500),employeeUid:r.employeeUid,createdAt:Date.now()},{applyLocally:false});if(!result.committed)throw Error('التقييم موجود مسبقاً');alert('تم حفظ التقييم في Firebase.');});
  }
  function beginCloudExtras(u){cloudStops.forEach(f=>f());cloudStops=[];employeeSettings={};employeeSettingsReady=false;feedback={};feedbackReady=false;renderSettings();if(!u)return;
-   const admin=isFirebaseAdmin(u);if(admin||!u.isAnonymous)cloudStops.push(onValue(ref(db,admin?'raayaEmployeeSettings':'raayaEmployeeSettings/'+u.uid),snap=>{if(current()?.uid!==u.uid)return;employeeSettings=admin?(snap.val()||{}):{[u.uid]:snap.val()||{}};employeeSettingsReady=true;renderSettings();if(latestHoursSnapshot!==null&&hoursLedgerPanel)showHoursLedger(latestHoursSnapshot,admin);},()=>{employeeSettingsReady=false;renderSettings();}));
+   const admin=isFirebaseAdmin(u);if(admin||!u.isAnonymous)cloudStops.push(onValue(ref(db,admin?'raayaEmployeeSettings':'raayaEmployeeSettings/'+u.uid),snap=>{if(current()?.uid!==u.uid)return;employeeSettings=admin?(snap.val()||{}):{[u.uid]:snap.val()||{}};employeeSettingsReady=true;renderSettings();renderCloudEmployeeRecords();if(latestHoursSnapshot!==null&&hoursLedgerPanel)showHoursLedger(latestHoursSnapshot,admin);},()=>{employeeSettingsReady=false;renderSettings();renderCloudEmployeeRecords();}));
    cloudStops.push(onValue(ref(db,admin?'raayaCareFeedback':'raayaCareFeedback/'+u.uid),snap=>{if(current()?.uid!==u.uid)return;feedback=admin?(snap.val()||{}):{[u.uid]:snap.val()||{}};feedbackReady=true;if(admin)renderShared();else renderOwnerRequests();},()=>{feedbackReady=false;if(admin)renderShared();else renderOwnerRequests();}));
  }
 
@@ -1556,9 +1834,12 @@ try {
  window.raayaCloudSaveJob=async(item,password)=>{
   const {u,n}=await phoneSession(item.phone,password,true);
   const id='activation',target=ref(db,'raayaShared/jobs/'+u.uid+'/'+id);
-  if((await get(target)).exists())throw Error('طلب التوظيف موجود بالفعل؛ تابع حالته داخل التطبيق');
-  const record={id,ownerUid:u.uid,sourceId:id,name:String(item.name||'').trim().slice(0,120),phone:'0'+n,city:String(item.city||'').slice(0,80),gender:String(item.gender||'').slice(0,20),experience:String(item.experience||'').slice(0,2000),activationMode:'phone_password',status:'قيد المراجعة',createdAt:Date.now()};
-  await set(target,record);const snap=await get(target);if(!snap.exists()||snap.val().ownerUid!==u.uid)throw Error('لم يتم تأكيد وصول طلب التوظيف');return true;
+  const record={id,ownerUid:u.uid,sourceId:id,name:String(item.name||'').trim().slice(0,120),phone:'0'+n,city:String(item.city||'').slice(0,80),gender:String(item.gender||'').slice(0,20),experience:String(item.experience||'').slice(0,2000),activationMode:'phone_password',status:'قيد المراجعة',createdAt:serverTimestamp()};
+  const existing=(await get(target)).val();
+  if(existing?.status==='مرفوض'&&(await get(ref(db,'raayaEmployeeSettings/'+u.uid+'/active'))).val()===true)throw Error('راجع الإدارة؛ توجد إعدادات حساب فعّال.');
+  if(existing&&!nextJobRecord(existing,record))throw Error('طلب التوظيف موجود بالفعل؛ تابع حالته داخل التطبيق');
+  const expected=jobAttempt(existing),result=await runTransaction(target,old=>{if(current()?.uid!==u.uid)return;if(!!old!==!!existing||jobAttempt(old)!==expected)return;return nextJobRecord(old,record);},{applyLocally:false});
+  if(!result.committed||result.snapshot.val()?.ownerUid!==u.uid)throw Error('لم يُحفظ الطلب؛ تغيرت حالته، تابع الحالة ثم حاول مجدداً.');return true;
  };
 window.raayaCloudSaveRequest=save;
  document.getElementById('raayaCloudTest').onclick=()=>say('اختبار إنشاء الطلبات الوهمية معطّل لحماية قاعدة البيانات');
@@ -1673,6 +1954,7 @@ window.raayaCloudSaveRequest=save;
    const {getAuth,signInWithCustomToken}=await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js');
    const adminAuth=getAuth(app);
    await signInWithCustomToken(adminAuth,data.customToken);
+   window.raayaAuditBindName?.(adminAuth.currentUser?.uid,norm(nameEl.value));
    err.textContent='';wrap.classList.add('hide');codeEl.value='';
    person=norm(nameEl.value);role='admin';
    window.raayaVerifiedAdminSession=true;
@@ -2117,7 +2399,7 @@ run();
   const root=document.getElementById(id==='adminRequests'?'raayaSharedAdminItems':id==='adminJobs'?'raayaSharedJobsFeed':id==='adminHours'?'raayaSubmittedHoursFeed':'');if(!root)return null;
   let shown=0;
   for(const card of root.querySelectorAll('[data-shared-status]')){
-   const visible=match(id,category,{status:card.dataset.sharedStatus,payment:card.dataset.sharedPayment,raayaVisit:{state:card.dataset.sharedVisit}});
+   const visible=id==='adminRequests'&&card.dataset.sharedArchived==='true'?category==='archive':match(id,category,{status:card.dataset.sharedStatus,payment:card.dataset.sharedPayment,raayaVisit:{state:card.dataset.sharedVisit}});
    card.hidden=!visible;card.style.display=visible?'':'none';if(visible)shown++;
   }
   if(id==='adminRequests'){
@@ -2129,7 +2411,9 @@ run();
    let h=root.querySelector('h4');if(!h){h=document.createElement('h4');root.prepend(h);}
    const title=(titles[l]||titles.ar)[category]+(state==='ready'?' ('+shown+')':'');if(h.textContent!==title)h.textContent=title;
    let message=root.querySelector('[data-request-category-message]');if(!message){message=document.createElement('p');message.dataset.requestCategoryMessage='1';message.setAttribute('role','status');h.after(message);}
-   const text=state==='error'?messages.error:state!=='ready'?messages.loading:shown===0?messages.empty:'';
+   const archiveState=feed?.dataset.archiveLoadState||'loading';
+   const archiveNotice=category==='archive'&&archiveState!=='ready'?(archiveState==='error'?({ar:'تعذر تحميل الطلبات المحذوفة المؤرشفة؛ القائمة قد تكون ناقصة.',en:'Unable to load deleted archived requests; the list may be incomplete.',he:'לא ניתן לטעון בקשות שנמחקו מהארכיון; הרשימה עשויה להיות חלקית.'}[l]||messages.error):({ar:'جاري تحميل الطلبات المحذوفة المؤرشفة…',en:'Loading deleted archived requests…',he:'טוען בקשות שנמחקו מהארכיון…'}[l]||messages.loading)):'';
+   const text=state==='error'?messages.error:state!=='ready'?messages.loading:archiveNotice|| (shown===0?messages.empty:'');
    if(message.textContent!==text)message.textContent=text;message.hidden=!text;
    for(const node of root.children)if(node.tagName==='P'&&node!==message&&!node.dataset.sharedStatus&&node.textContent.trim()==='لا توجد سجلات مشتركة')node.hidden=true;
   }
@@ -2784,17 +3068,31 @@ window.raayaOpenSecureBank=async function(button){
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js')]);
  const app=getApps().find(a=>a.name==='[DEFAULT]')||initializeApp(cfg),auth=getAuth(app),db=getDatabase(app);
  const admins=new Set(['FZbVofv8lFWtjSXPDsIRngYmK8H3','I2m6vtkc0VX3xs3OWhbZ4vMg7SE3']);
- let stop=null;
+ let stops=[];
+ const cleanName=v=>typeof v==='string'?v.trim():'';
+ function legacyNames(data){
+  const names=new Map();
+  for(const [uid,jobs] of Object.entries(data||{})){
+   const approved=Object.values(jobs||{}).filter(j=>j?.ownerUid===uid&&j.status==='مقبول'&&cleanName(j.name));
+   const activation=approved.filter(j=>j.activationMode==='phone_password'&&j.sourceId==='activation');
+   const unique=[...new Set((activation.length?activation:approved).map(j=>cleanName(j.name)))];
+   if(unique.length===1)names.set(uid,unique[0]);
+  }
+  return names;
+ }
+ const salaryName=(r,uid,names)=>cleanName(r.employeeName)||cleanName(r.name)||names.get(uid)||'الاسم غير متاح';
  const node=(tag,value)=>{const e=document.createElement(tag);if(value!==undefined)e.textContent=value;return e};
- function mount(uid){if(stop){stop();stop=null}document.getElementById('raayaCloudSalaryPanel')?.remove();if(!uid)return;
+ function mount(uid){stops.forEach(fn=>fn());stops=[];document.getElementById('raayaCloudSalaryPanel')?.remove();if(!uid)return;
  const admin=admins.has(uid),parent=document.getElementById(admin?'admin':'staff');if(!parent)return;
  const panel=node('section');panel.id='raayaCloudSalaryPanel';panel.className='pill';panel.hidden=true;panel.appendChild(node('h3',admin?'الرواتب الشهرية عبر Firebase':'راتبي الشهري عبر Firebase'));
  const output=node('div','جاري تحميل السجلات…');panel.appendChild(output);parent.appendChild(panel);
+ let names=new Map(),data=null,failed=false;
+ const live=()=>auth.currentUser?.uid===uid&&panel.isConnected;
  const printSalary=(employeeUid,month,r)=>{
   const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const win=window.open('','_blank');
   if(!win){alert('اسمح بفتح نافذة كشف الراتب ثم اختر حفظ كملف PDF');return}
-  const rows=[['الموظف',r.employeeName||r.name||employeeUid],['الشهر',month],['الساعات المعتمدة',r.hours??'—'],['سعر الساعة (شيكل)',r.rate??'—'],['إجمالي الراتب (شيكل)',r.amount??'—'],['حالة الراتب',r.status||'بانتظار الاعتماد'],['مرجع التحويل',r.transferReference||'غير مسجل']];
+  const rows=[['الموظف',salaryName(r,employeeUid,names)],['الشهر',month],['الساعات المعتمدة',r.hours??'—'],['سعر الساعة (شيكل)',r.rate??'—'],['إجمالي الراتب (شيكل)',r.amount??'—'],['حالة الراتب',r.status||'بانتظار الاعتماد'],['مرجع التحويل',r.transferReference||'غير مسجل']];
   win.document.open();
   win.document.write('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>كشف راتب رايا كير</title><style>body{font-family:Arial,sans-serif;margin:40px;color:#172b4d}h1{color:#075fa8}table{border-collapse:collapse;width:100%}td{padding:12px;border:1px solid #aaa}td:first-child{font-weight:bold;width:45%}p{margin-top:30px}@media print{button{display:none}}</style><h1>رايا كير – كشف راتب</h1><table>'+rows.map(([a,b])=>'<tr><td>'+esc(a)+'</td><td>'+esc(b)+'</td></tr>').join('')+'</table><p>هذا الكشف يعكس بيانات الراتب المسجلة في النظام وقت إنشائه، ولا يثبت التحويل البنكي إلا بوجود حالة التحويل ومرجعه.</p><button onclick="window.print()">طباعة / حفظ PDF</button></html>');
   win.document.close();win.focus();
@@ -2804,23 +3102,32 @@ window.raayaOpenSecureBank=async function(button){
   b.onclick=()=>printSalary(employeeUid,month,r);container.appendChild(b);
  };
  const path=admin?'raayaMonthlySalaries':'raayaMonthlySalaries/'+uid;
- stop=onValue(ref(db,path),snapshot=>{
-  output.replaceChildren();const data=snapshot.val()||{};
+ function draw(){
+  if(!live())return;
+  if(failed){output.textContent='تعذر تحميل الرواتب؛ تأكد من قواعد Firebase';return;}
+  if(data===null)return;
+  output.replaceChildren();
   if(!admin){for(const [month,r] of Object.entries(data)){if(!r||typeof r!=='object')continue;{const item=node('div');item.className='pill';item.appendChild(node('p',`${month} | الساعات: ${r.hours??0} | سعر الساعة: ${r.rate??0} شيكل | الراتب: ${r.amount??0} شيكل | الحالة: ${r.status||'بانتظار الاعتماد'}`));addPdf(item,uid,month,r);output.appendChild(item)}}}
   else{for(const [employeeUid,months] of Object.entries(data)){if(!months||typeof months!=='object')continue;
     for(const [month,r] of Object.entries(months)){if(!r||typeof r!=='object')continue;
-     const item=node('div');item.className='pill';item.appendChild(node('p',`الموظف: ${employeeUid} | الشهر: ${month} | المبلغ: ${r.amount??0} شيكل | الحالة: ${r.status||'بانتظار الاعتماد'}`));
+     const item=node('div');item.className='pill';item.appendChild(node('p',`الموظف: ${salaryName(r,employeeUid,names)} | الشهر: ${month} | المبلغ: ${r.amount??0} شيكل | الحالة: ${r.status||'بانتظار الاعتماد'}`));
+     if(salaryName(r,employeeUid,names)==='الاسم غير متاح')item.appendChild(node('p','معرّف الحساب للمراجعة: '+employeeUid));
      if(r.status==='معتمد'){
       const b=node('button','تسجيل تحويل الراتب');b.type='button';b.onclick=async()=>{
        if(!confirm('هل تم تحويل المبلغ فعلياً من البنك؟ هذا الزر يسجل التحويل ولا يرسل أموالاً.'))return;
        const reference=prompt('أدخل مرجع التحويل البنكي (إجباري)');if(!reference?.trim())return;
-       b.disabled=true;try{const salaryRef=ref(db,`raayaMonthlySalaries/${employeeUid}/${month}`);const result=await runTransaction(salaryRef,latest=>{if(!latest||latest.status!=='معتمد'||!(Number(latest.amount)>0))return;return {...latest,status:'تم التحويل',transferReference:reference.trim(),paidAt:Date.now(),paidBy:uid};},{applyLocally:false});if(!result.committed)alert('لم يُسجل التحويل: الراتب غير معتمد أو تم تحديثه من جهاز آخر.');}catch{alert('تعذر حفظ التحويل في Firebase')}finally{b.disabled=false}
+ const localDay=(at=Date.now())=>{if(typeof at!=='number'||!Number.isFinite(at)||at<=0)return '';try{const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Hebron',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(at));const get=k=>parts.find(p=>p.type===k)?.value;return `${get('year')}-${get('month')}-${get('day')}`}catch{return ''}};
+ const validDay=d=>{if(typeof d!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(d))return false;const t=Date.parse(d+'T00:00:00Z');return Number.isFinite(t)&&new Date(t).toISOString().slice(0,10)===d};
+       const transferDate=prompt('أدخل تاريخ التحويل البنكي الفعلي (YYYY-MM-DD)',localDay());if(transferDate===null)return;if(!validDay(transferDate)||transferDate>localDay()){alert('تاريخ التحويل غير صالح أو مستقبلي');return;}
+       b.disabled=true;try{const actor=uid;const salaryRef=ref(db,`raayaMonthlySalaries/${employeeUid}/${month}`);const result=await runTransaction(salaryRef,latest=>{if(!latest||latest.status!=='معتمد'||!(Number(latest.amount)>0))return;return {...latest,status:'تم التحويل',transferReference:reference.trim(),transferDate,paidAt:Date.now(),paidBy:actor};},{applyLocally:false});if(!result.committed)alert('لم يُسجل التحويل: الراتب غير معتمد أو تم تحديثه من جهاز آخر.');else await window.raayaAuditAfter(db,auth,actor,'salary_paid',employeeUid+'/'+month);}catch{alert('تعذر حفظ التحويل في Firebase')}finally{b.disabled=false}
       };item.appendChild(b);
      }addPdf(item,employeeUid,month,r);output.appendChild(item);
     }
    }}
   if(!output.childNodes.length)output.textContent='لا توجد سجلات رواتب سحابية';
- },()=>{output.textContent='تعذر تحميل الرواتب؛ تأكد من قواعد Firebase'});
+ }
+ if(admin)stops.push(onValue(ref(db,'raayaShared/jobs'),snap=>{if(live()){names=legacyNames(snap.val());draw();}},()=>{if(live()){names=new Map();draw();}}));
+ stops.push(onValue(ref(db,path),snapshot=>{if(live()){data=snapshot.val()||{};failed=false;draw();}},()=>{if(live()){failed=true;draw();}}));
  }
  onAuthStateChanged(auth,user=>mount(user?.uid||''));
 })().catch(()=>{});
@@ -2864,7 +3171,7 @@ window.raayaOpenSecureBank=async function(button){
    if(kind==='resume'){if(!safeDate(old.endDate)||old.endDate<=today()){status.textContent='انتهت مدة الاشتراك؛ استخدم التجديد';return}patch={status:old.statusBeforePause==='نشط'?'نشط':'بانتظار الدفع',statusBeforePause:null};}
    if(kind==='delete'&&!confirm('حذف الاشتراك نهائياً؟'))return;
    if(!authorized())return;busy=true;b.disabled=true;status.textContent='جاري حفظ الإجراء…';
-   try{const target=ref(db,'raayaSubscriptions/'+r.uid+'/'+r.id);await get(target);const result=await runTransaction(target,current=>{if(!authorized()||!current||JSON.stringify(current)!==JSON.stringify(old))return;return kind==='delete'?null:{...current,...patch,updatedAt:Date.now(),updatedBy:user.uid}},{applyLocally:false});if(live()){status.textContent=result.committed?'تم حفظ الإجراء في Firebase':'تغير الاشتراك؛ حدّث القائمة وحاول مجدداً';if(result.committed&&editing?.id===r.id&&editing.uid===r.uid)reset()}}
+   try{const target=ref(db,'raayaSubscriptions/'+r.uid+'/'+r.id);await get(target);const result=await runTransaction(target,current=>{if(!authorized()||!current||JSON.stringify(current)!==JSON.stringify(old))return;return kind==='delete'?null:{...current,...patch,updatedAt:Date.now(),updatedBy:user.uid}},{applyLocally:false});if(result.committed)await window.raayaAuditAfter(db,auth,user.uid,'subscription_'+kind,r.uid+'/'+r.id);if(live()){status.textContent=result.committed?'تم حفظ الإجراء في Firebase':'تغير الاشتراك؛ حدّث القائمة وحاول مجدداً';if(result.committed&&editing?.id===r.id&&editing.uid===r.uid)reset()}}
    catch(e){if(live())status.textContent='تعذر حفظ الإجراء؛ راجع الاتصال وصلاحيات Firebase';}finally{busy=false;b.disabled=false;}
   }
   function draw(){listing.replaceChildren();if(loading){listing.append(el('p','جاري تحميل الاشتراكات…'));return}if(!rows.length)listing.append(el('p','لا توجد اشتراكات مسجلة'));
@@ -2878,7 +3185,7 @@ window.raayaOpenSecureBank=async function(button){
    form.addEventListener('submit',async e=>{e.preventDefault();if(!authorized()||busy)return;const uid=customer.value,p=plan.value.trim(),cost=Number(price.value),duration=Number(months.value),s=start.value,state=statusField.value,old=editing;
     if(!validKey(uid)||admins.has(uid)||(!old&&!clients.has(uid))||!p||price.value===''||!Number.isFinite(cost)||cost<0||!Number.isInteger(duration)||duration<1||duration>120||!safeDate(s)||!states.includes(state)){status.textContent='تحقق من بيانات الاشتراك والعميل';return}
     const endDate=endOf(s,duration);if(state==='نشط'&&endDate<=today()){status.textContent='لا يمكن تفعيل اشتراك انتهت مدته';return}
-    busy=true;save.disabled=true;status.textContent='جاري الحفظ…';try{const values={customerName:clients.get(uid)||old?.v.customerName||'',plan:p,price:cost,durationMonths:duration,startDate:s,endDate,status:state,updatedAt:Date.now(),updatedBy:user.uid};if(old){const target=ref(db,'raayaSubscriptions/'+old.uid+'/'+old.id);await get(target);const result=await runTransaction(target,current=>authorized()&&current&&JSON.stringify(current)===JSON.stringify(old.v)?{...current,...values}:undefined,{applyLocally:false});if(!result.committed)throw Error('تغير الاشتراك؛ أعد فتح التعديل')}else{if(!authorized())return;await set(push(ref(db,'raayaSubscriptions/'+uid)),{...values,createdBy:user.uid,createdAt:Date.now()})}if(live()){reset();status.textContent='تم حفظ الاشتراك في Firebase'}}catch(err){if(live())status.textContent='تعذر الحفظ؛ راجع صلاحيات Firebase أو أعد فتح التعديل'}finally{busy=false;save.disabled=false}
+    busy=true;save.disabled=true;status.textContent='جاري الحفظ…';try{const values={customerName:clients.get(uid)||old?.v.customerName||'',plan:p,price:cost,durationMonths:duration,startDate:s,endDate,status:state,updatedAt:Date.now(),updatedBy:user.uid};if(old){const target=ref(db,'raayaSubscriptions/'+old.uid+'/'+old.id);await get(target);const result=await runTransaction(target,current=>authorized()&&current&&JSON.stringify(current)===JSON.stringify(old.v)?{...current,...values}:undefined,{applyLocally:false});if(!result.committed)throw Error('تغير الاشتراك؛ أعد فتح التعديل');await window.raayaAuditAfter(db,auth,user.uid,'subscription_edit',old.uid+'/'+old.id)}else{if(!authorized())return;const id=push(ref(db,'raayaSubscriptions/'+uid)).key;await window.raayaAuditAtomic(db,auth,user.uid,{['raayaSubscriptions/'+uid+'/'+id]:{...values,createdBy:user.uid,createdAt:Date.now()}},'subscription_create',uid+'/'+id)}if(live()){reset();status.textContent='تم حفظ الاشتراك في Firebase'}}catch(err){if(live())status.textContent='تعذر الحفظ؛ راجع صلاحيات Firebase أو أعد فتح التعديل'}finally{busy=false;save.disabled=false}
    });
    stops.push(onValue(ref(db,'raayaShared/requests'),snap=>{if(!live())return;clients=new Map();for(const [uid,items] of Object.entries(snap.val()||{})){if(!validKey(uid)||admins.has(uid))continue;for(const v of Object.values(items||{})){if(v?.ownerUid&&v.ownerUid!==uid)continue;const name=String(v?.name||v?.clientName||v?.client||'').trim();if(name){clients.set(uid,name);break}}}clientNote.textContent=clients.size?'اختر العميل من طلبات الرعاية المسجلة.':'لا توجد أسماء عملاء في طلبات الرعاية المسجلة.';refreshClients();draw()},()=>{if(live())clientNote.textContent='تعذر تحميل أسماء العملاء؛ تحقق من صلاحيات قراءة الطلبات'}));
   }
@@ -2933,11 +3240,52 @@ window.raayaOpenSecureBank=async function(button){
     finally{busy=false;if(live())refreshSave()}
    };
   }
+  let rows=null,names=new Map(),reviews={},reviewReady=false,reportFailed=false,reviewFailed=false;
+  const pending=new Set();
+  const keyValid=x=>typeof x==='string'&&x.length>0&&!/[.#$\[\]\/\x00-\x1f\x7f]/.test(x);
+  function draw(){
+   if(!live())return;
+   results.replaceChildren();
+   if(reportFailed){results.append(make('p','تعذر تحميل التقارير؛ تحقق من صلاحيات Firebase.'));return;}
+   if(rows===null){results.append(make('p','جاري تحميل التقارير…'));return;}
+   if(reviewFailed)results.append(make('p','تعذر تحميل حالات المراجعة؛ تحقق من صلاحيات Firebase.'));
+   if(!rows.length){results.append(make('p','لا توجد تقارير حتى الآن'));return;}
+   for(const {uid,id,r} of rows){
+    const box=make('div');box.className='pill';const review=reviews[uid]?.[id];
+    const state=reviewReady?(review?.status==='reviewed'?'تمت المراجعة':'بانتظار مراجعة الإدارة'):(reviewFailed?'حالة المراجعة غير متاحة':'جاري تحميل حالة المراجعة');
+    box.append(make('p',(admin?'الموظف: '+(names.get(uid)||'اسم غير متاح — '+uid)+' | ':'')+'الزيارة: '+(r.visitId||'—')+' | التاريخ: '+(r.date||'—')+' | الحالة: '+state),make('p','الرعاية: '+(r.details||'—')));
+    if(r.notes)box.append(make('p','ملاحظات: '+r.notes));
+    if(reviewReady&&review?.status==='reviewed'&&Number.isFinite(review.reviewedAt))box.append(make('p','تاريخ المراجعة: '+new Date(review.reviewedAt).toLocaleString('ar')));
+    const key=uid+'/'+id;
+    if(admin&&reviewReady&&!review&&r.employeeUid===uid){
+     const btn=make('button','تأكيد مراجعة التقرير');btn.type='button';btn.disabled=pending.has(key);
+     btn.onclick=async()=>{
+      if(!live()||!admins.has(auth.currentUser.uid)||pending.has(key)||reviews[uid]?.[id])return;
+      if(!confirm('تأكيد أنك راجعت هذا التقرير؟ لا يعتمد هذا الإجراء ساعات العمل أو الراتب.'))return;
+      pending.add(key);draw();message.textContent='جاري حفظ المراجعة…';
+      try{await window.raayaAuditAtomic(db,auth,user.uid,{['raayaDailyCareReviews/'+key]:{status:'reviewed',reviewedBy:user.uid,reviewedAt:serverTimestamp()}},'care_report_reviewed',key);if(live())message.textContent='تم حفظ مراجعة التقرير في Firebase.';}
+      catch(e){if(live())message.textContent='تعذر تأكيد المراجعة؛ تحقق من الاتصال والصلاحيات أو من عدم مراجعة التقرير مسبقاً.';}
+      finally{pending.delete(key);draw();}
+     };box.append(btn);
+    }
+    results.append(box);
+   }
+  }
+  if(admin)stops.push(onValue(ref(db,'raayaShared/jobs'),snap=>{
+   if(!live())return;names=new Map();
+   for(const [uid,jobs] of Object.entries(snap.val()||{})){
+    const candidates=Object.values(jobs||{}).filter(j=>j&&j.ownerUid===uid&&j.status==='مقبول'&&typeof j.name==='string'&&j.name.trim());
+    const job=candidates.find(j=>j.activationMode==='phone_password')||candidates[0];if(job)names.set(uid,job.name.trim());
+   }draw();
+  },()=>{if(live()){names=new Map();draw();}}));
+  stops.push(onValue(ref(db,admin?'raayaDailyCareReviews':'raayaDailyCareReviews/'+user.uid),snap=>{
+   if(!live())return;reviews=admin?(snap.val()||{}):{[user.uid]:snap.val()||{}};reviewReady=true;reviewFailed=false;draw();
+  },()=>{if(live()){reviewReady=false;reviewFailed=true;draw();}}));
   stops.push(onValue(ref(db,admin?'raayaDailyCareReports':'raayaDailyCareReports/'+user.uid),snap=>{
-   if(!live())return;const data=snap.val()||{};const rows=admin?Object.entries(data).flatMap(([uid,reports])=>Object.values(reports||{}).map(r=>({uid,r}))):Object.values(data).map(r=>({uid:user.uid,r}));
-   results.replaceChildren();rows.sort((a,b)=>(b.r?.createdAt||0)-(a.r?.createdAt||0));if(!rows.length){results.append(make('p','لا توجد تقارير حتى الآن'));return}
-   for(const {uid,r} of rows){if(!r||typeof r!=='object')continue;const box=make('div');box.className='pill';box.append(make('p',(admin?'الموظف: '+uid+' | ':'')+'الزيارة: '+(r.visitId||'—')+' | التاريخ: '+(r.date||'—')+' | الحالة: '+(r.status||'—')),make('p','الرعاية: '+(r.details||'—')));if(r.notes)box.append(make('p','ملاحظات: '+r.notes));results.append(box)}
-  },()=>{if(live())results.textContent='تعذر تحميل التقارير؛ تحقق من صلاحيات تقارير الرعاية اليومية في Firebase.'}));
+   if(!live())return;const data=snap.val()||{};
+   rows=(admin?Object.entries(data).flatMap(([uid,reports])=>Object.entries(reports||{}).map(([id,r])=>({uid,id,r}))):Object.entries(data).map(([id,r])=>({uid:user.uid,id,r}))).filter(({uid,id,r})=>keyValid(uid)&&keyValid(id)&&r&&typeof r==='object'&&r.employeeUid===uid);
+   rows.sort((a,b)=>(b.r.createdAt||0)-(a.r.createdAt||0));reportFailed=false;draw();
+  },()=>{if(live()){reportFailed=true;draw();}}));
  }
  onAuthStateChanged(auth,mount);
 })().catch(e=>console.warn('RAAYA daily reports:',e));
@@ -2964,7 +3312,7 @@ window.raayaOpenSecureBank=async function(button){
  const add=(parent,title)=>{if(!parent)return null;if(parent.id==='client')return document.getElementById('raayaClientReminderPanel');const btn=el('button',title);btn.type='button';const box=el('div');box.hidden=true;box.className='pill';btn.onclick=()=>{box.hidden=!box.hidden};parent.append(btn,box);return box};
  const employeeBox=add(document.getElementById('workerTasks'),'تذكيرات زياراتي');
  const clientBox=add(document.getElementById('client'),'تذكيرات الرعاية');
- const adminBox=add(document.getElementById('admin'),'متابعة الزيارات والتذكيرات');if(adminBox)adminBox.id='raayaAdminVisitReminders';
+ const adminBox=add(document.getElementById('admin'),'متابعة الزيارات والتذكيرات');if(adminBox){adminBox.id='raayaAdminVisitReminders';window.raayaRenderAdminVisitTracking?.();}
  let stop=()=>{},staffStop=()=>{},uid=null,seen=new Set();
  function toRows(data){return Object.entries(data||{}).flatMap(([owner,records])=>Object.entries(records||{}).map(([id,v])=>({...v,ownerUid:v?.ownerUid||owner,sourceId:id}))).filter(x=>x&&typeof x==='object')}
  function dateOf(r){const raw=r.visitDate||r.date||r.scheduledDate;const time=r.visitTime||r.time||'00:00';if(!raw)return null;const d=new Date(String(raw).includes('T')?raw:String(raw)+'T'+String(time).slice(0,5)+':00');return Number.isNaN(d.getTime())?null:d}
@@ -2991,12 +3339,12 @@ window.raayaOpenSecureBank=async function(button){
   stop();staffStop();stop=()=>{};staffStop=()=>{};uid=user?.uid||null;seen.clear();
   for(const box of [employeeBox,clientBox,adminBox])if(box)box.textContent=user?'جاري تحميل الزيارات من Firebase…':'سجل الدخول لعرض التذكيرات';
   if(!uid)return;
+  if(admins.has(uid)){window.raayaRenderAdminVisitTracking?.();if(employeeBox)employeeBox.textContent='متاح للموظف فقط';if(clientBox)clientBox.textContent='متاح للعميل فقط';return;}
   if(!admins.has(uid))staffStop=onValue(ref(db,'raayaEmployeeAssignments/'+uid),snap=>{const rows=Object.values(snap.val()||{}).flatMap(v=>v&&v.employeeUid?[v]:Object.values(v||{}));draw(employeeBox,rows,'employee');},()=>{if(employeeBox)employeeBox.textContent='تعذر تحميل تذكيرات الموظف';});
-  stop=onValue(ref(db,admins.has(uid)?'raayaShared/requests':'raayaShared/requests/'+uid),snap=>{
-   const admin=admins.has(uid),rows=toRows(admin?snap.val():{[uid]:snap.val()});
-   if(admin){draw(adminBox,rows,'admin');if(employeeBox)employeeBox.textContent='متاح للموظف فقط';if(clientBox)clientBox.textContent='متاح للعميل فقط'}
-   else{draw(clientBox,rows,'client')}
-  },()=>{for(const box of [employeeBox,clientBox,adminBox])if(box)box.textContent='تعذر تحميل التذكيرات: صلاحيات قراءة الزيارات في Firebase غير متاحة لهذا الحساب.'});
+  const account=uid;
+  stop=onValue(ref(db,'raayaShared/requests/'+account),snap=>{
+   if(uid!==account||auth.currentUser?.uid!==account)return;draw(clientBox,toRows({[account]:snap.val()}),'client');
+  },()=>{if(uid===account&&auth.currentUser?.uid===account&&clientBox)clientBox.textContent='تعذر تحميل التذكيرات: صلاحيات قراءة الزيارات في Firebase غير متاحة لهذا الحساب.';});
  });
 })().catch(()=>{});
 </script>
@@ -3070,7 +3418,7 @@ window.raayaOpenSecureBank=async function(button){
      try{
       const target=ref(db,`raayaEmployeeLeaves/${worker}/${id}`),snap=await get(target);
       if(!snap.exists()||snap.val().status!=='pending'){adminMsg.textContent='الطلب تغير بالفعل، حدّث القائمة';return}
-      await update(target,{status,reviewedBy:uid,reviewedAt:Date.now()});adminMsg.textContent='تم تحديث حالة الإجازة';
+      await window.raayaAuditAtomic(db,auth,uid,Object.fromEntries(Object.entries({status,reviewedBy:uid,reviewedAt:Date.now()}).map(([k,v])=>['raayaEmployeeLeaves/'+worker+'/'+id+'/'+k,v])),status==='approved'?'leave_approved':'leave_rejected',worker+'/'+id);adminMsg.textContent='تم تحديث حالة الإجازة';
      }catch{adminMsg.textContent='تعذر تحديث الطلب: راجع صلاحيات Firebase'}finally{b.disabled=false}
     };box.append(b)
    }
@@ -3098,7 +3446,7 @@ window.raayaOpenSecureBank=async function(button){
 (async()=>{
  const c=document.getElementById('raaya-firebase-config');if(!c)return;
  let cfg;try{cfg=JSON.parse(c.textContent)}catch{return}
- const [{initializeApp,getApps},{getAuth,onAuthStateChanged},{getDatabase,ref,onValue,get,runTransaction,push,set,serverTimestamp}]=await Promise.all([
+ const [{initializeApp,getApps},{getAuth,onAuthStateChanged},{getDatabase,ref,onValue,get,runTransaction,push,set,update,serverTimestamp}]=await Promise.all([
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js')]);
@@ -3111,7 +3459,31 @@ window.raayaOpenSecureBank=async function(button){
  const adminRequests=E('div'),adminInvoices=E('div'),clientInvoices=E('div'),msg=E('p');
  ap.append(E('h3','إصدار الفواتير'),msg,adminRequests,E('h3','الفواتير الصادرة'),adminInvoices);
  cp.append(E('h3','فواتيري'),clientInvoices);
- let uid=null,stop=()=>{},stopRequests=()=>{},requests=[];
+ let uid=null,stop=()=>{},stopRequests=()=>{},requests=[],invoiceCache={};
+ const eligible=r=>r&&['بانتظار الدفع','تم الدفع','مدفوعة','قيد التنفيذ','مكتملة'].includes(r.status)&&Number.isFinite(r.amount)&&r.amount>0;
+ async function confirmPayment(owner,key,invoice,button){
+  const actor=uid;if(!admins.has(actor))return;
+  const receipt=prompt('أدخل مرجع إثبات استلام كامل مبلغ الفاتورة (رقم إيصال أو مرجع تحويل مؤكد). هذا لا ينفذ أي تحويل مالي.');
+  if(receipt===null||!receipt.trim()||receipt.trim().length>160)return;
+  if(!confirm('هل تحققت من استلام كامل مبلغ '+invoice.amount+' شيكل فعلياً خارج التطبيق؟'))return;
+ const localDay=(at=Date.now())=>{if(typeof at!=='number'||!Number.isFinite(at)||at<=0)return '';try{const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Hebron',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(at));const get=k=>parts.find(p=>p.type===k)?.value;return `${get('year')}-${get('month')}-${get('day')}`}catch{return ''}};
+ const validDay=d=>{if(typeof d!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(d))return false;const t=Date.parse(d+'T00:00:00Z');return Number.isFinite(t)&&new Date(t).toISOString().slice(0,10)===d};
+  const paymentDate=prompt('أدخل تاريخ استلام الدفعة الفعلي (YYYY-MM-DD)',localDay());if(paymentDate===null)return;if(!validDay(paymentDate)||paymentDate>localDay()){alert('تاريخ الدفع غير صالح أو مستقبلي');return;}
+  button.disabled=true;
+  try{
+   const ip=`raayaInvoices/${owner}/${key}`,op=`raayaShared/requests/${owner}/${key}`;
+   const [is,os]=await Promise.all([get(ref(db,ip)),get(ref(db,op))]);
+   const i=is.val(),o=os.val();
+   if(uid!==actor||auth.currentUser?.uid!==actor||!i||i.paymentStatus!=='بانتظار الدفع'||!eligible(o)||i.amount!==o.amount||i.amount!==invoice.amount||o.ownerUid!==owner||String(o.sourceId)!==key)throw Error('تغيرت الفاتورة أو الطلب، أو المبلغ غير مطابق؛ راجع الإدارة');
+   const at=Date.now();const changes={
+    [ip+'/paymentStatus']:'تم الدفع',[ip+'/paymentDate']:paymentDate,[ip+'/paidAt']:at,[ip+'/paidBy']:actor,[ip+'/paymentReference']:receipt.trim(),
+    [op+'/payment']:'تم الدفع',[op+'/paymentConfirmedAt']:at,[op+'/paymentConfirmedBy']:actor,[op+'/paymentReference']:receipt.trim()
+   };
+   if(o.status==='بانتظار الدفع')changes[op+'/status']='تم الدفع';
+   await window.raayaAuditAtomic(db,auth,actor,changes,'invoice_paid',owner+'/'+key);
+   msg.textContent='تم تسجيل استلام الدفعة وتحديث الطلب والفاتورة في Firebase.';
+  }catch(e){msg.textContent='تعذر تسجيل الدفعة: '+(e?.message||'راجع صلاحيات Firebase');}finally{button.disabled=false}
+ }
  const uniqueNumber=(owner,orderId)=>{
   // Hex encoding of both identifiers is injective, including separators.
   const hex=x=>Array.from(new TextEncoder().encode(String(x)),b=>b.toString(16).padStart(2,'0')).join('').toUpperCase();
@@ -3131,7 +3503,13 @@ window.raayaOpenSecureBank=async function(button){
     if(!r||typeof r!=='object')continue;n++;
     const d=E('div');d.className='pill';d.append(E('p',`${r.number||key} | ${r.customerName||'عميل'} | ${r.amount??'—'} شيكل | ${r.paymentStatus||'بانتظار الدفع'}`));
     const view=E('button','عرض الفاتورة'),pdf=E('button','تحميل PDF');
-    view.type=pdf.type='button';view.onclick=()=>printInvoice(r);pdf.onclick=()=>printInvoice(r);d.append(view,pdf);where.append(d);
+    view.type=pdf.type='button';view.onclick=()=>printInvoice(r);pdf.onclick=()=>printInvoice(r);d.append(view,pdf);
+    if(where===adminInvoices&&admins.has(uid)&&r.paymentStatus==='بانتظار الدفع'){
+     const order=requests.find(o=>o.ownerUid===owner&&String(o.sourceId)===key);
+     const b=E('button','تأكيد استلام الدفعة');b.type='button';b.disabled=!eligible(order)||order.amount!==r.amount;
+     if(b.disabled)b.title='يلزم طلب معتمد ومبلغ مطابق للفاتورة';b.onclick=()=>confirmPayment(owner,key,r,b);d.append(b);
+    }
+    where.append(d);
    }
   }
   if(!n)where.append(E('p','لا توجد فواتير'));
@@ -3141,7 +3519,7 @@ window.raayaOpenSecureBank=async function(button){
   for(const r of requests){
    const owner=r.ownerUid||r.clientUid,orderId=String(r.sourceId||r.id||'');
    const amount=Number(r.amount??r.approvedAmount??r.price);
-   if(!owner||!orderId||!Number.isFinite(amount)||amount<=0)continue;
+   if(!owner||!orderId||!eligible(r))continue;
    const d=E('div');d.className='pill';
    d.append(E('p',`${r.name||r.clientName||'عميل'} | الطلب ${orderId} | ${amount} شيكل`));
    const b=E('button','إصدار فاتورة');b.type='button';
@@ -3154,10 +3532,10 @@ window.raayaOpenSecureBank=async function(button){
      const source=await get(ref(db,`raayaShared/requests/${owner}/${orderId}`));
      if(!source.exists())throw Error('الطلب غير موجود');
      const latest=source.val(),value=Number(latest.amount??latest.approvedAmount??latest.price);
-     if(!Number.isFinite(value)||value<=0)throw Error('المبلغ غير معتمد');
+     if(!eligible(latest)||latest.ownerUid!==owner||String(latest.sourceId)!==orderId)throw Error('الطلب أو المبلغ غير معتمد');
      const proposed={number:uniqueNumber(owner,orderId),orderId,ownerUid:owner,customerName:latest.name||latest.clientName||'',service:latest.service||'',amount:value,currency:'ILS',paymentStatus:'بانتظار الدفع',issuedAt:Date.now(),issuedBy:uid};
      const result=await runTransaction(target,current=>current===null?proposed:undefined,{applyLocally:false});
-     msg.textContent=result.committed?'تم إصدار الفاتورة بنجاح':'هذه الفاتورة صادرة مسبقاً؛ لم يتم إنشاء نسخة مكررة';if(result.committed){try{await set(push(ref(db,'raayaAdminAudit')),{action:'invoice_issued',actorUid:uid,reference:proposed.number,at:serverTimestamp()})}catch{msg.textContent+=' (تعذر تسجيل العملية في سجل الإدارة)'}}
+     msg.textContent=result.committed?'تم إصدار الفاتورة بنجاح':'هذه الفاتورة صادرة مسبقاً؛ لم يتم إنشاء نسخة مكررة';if(result.committed)await window.raayaAuditAfter(db,auth,proposed.issuedBy,'invoice_issued',owner+'/'+orderId);
     }catch(e){msg.textContent='تعذر إصدار الفاتورة: '+(e?.message||'راجع قواعد Firebase')}
     finally{b.disabled=false}
    };
@@ -3166,12 +3544,12 @@ window.raayaOpenSecureBank=async function(button){
   if(!adminRequests.childNodes.length)adminRequests.append(E('p','لا توجد طلبات بمبالغ معتمدة متاحة'));
  }
  onAuthStateChanged(auth,user=>{
-  stop();stopRequests();stop=stopRequests=()=>{};uid=user?.uid||null;ap.hidden=true;
+  stop();stopRequests();stop=stopRequests=()=>{};uid=user?.uid||null;ap.hidden=true;requests=[];invoiceCache={};adminInvoices.replaceChildren();adminRequests.replaceChildren();clientInvoices.replaceChildren();
   if(!uid)return;
   if(admins.has(uid)){
-   stop=onValue(ref(db,'raayaInvoices'),snap=>renderInvoices(snap.val(),adminInvoices),()=>msg.textContent='صلاحيات قراءة الفواتير غير متاحة');
+   stop=onValue(ref(db,'raayaInvoices'),snap=>{invoiceCache=snap.val()||{};renderInvoices(invoiceCache,adminInvoices)},()=>msg.textContent='صلاحيات قراءة الفواتير غير متاحة');
    stopRequests=onValue(ref(db,'raayaShared/requests'),snap=>{
-    requests=Object.entries(snap.val()||{}).flatMap(([owner,items])=>Object.entries(items||{}).map(([id,r])=>({...r,ownerUid:r?.ownerUid||owner,sourceId:id})));renderRequests();
+    requests=Object.entries(snap.val()||{}).flatMap(([owner,items])=>Object.entries(items||{}).map(([id,r])=>({...r,ownerUid:r?.ownerUid||owner,sourceId:id})));renderRequests();renderInvoices(invoiceCache,adminInvoices);
    },()=>msg.textContent='تعذر تحميل الطلبات من Firebase');
   }else{
    stop=onValue(ref(db,'raayaInvoices/'+uid),snap=>renderInvoices({[uid]:snap.val()},clientInvoices),()=>clientInvoices.textContent='تعذر تحميل الفواتير: راجع صلاحيات Firebase');
@@ -3184,7 +3562,7 @@ window.raayaOpenSecureBank=async function(button){
 (async()=>{
  const cfgEl=document.getElementById('raaya-firebase-config');if(!cfgEl)return;
  let cfg;try{cfg=JSON.parse(cfgEl.textContent)}catch{return}
- const [{initializeApp,getApps},{getAuth,onAuthStateChanged},{getDatabase,ref,onValue,push,set}]=await Promise.all([
+ const [{initializeApp,getApps},{getAuth,onAuthStateChanged},{getDatabase,ref,onValue,push,update,serverTimestamp}]=await Promise.all([
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'),
  import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js')]);
@@ -3196,14 +3574,16 @@ window.raayaOpenSecureBank=async function(button){
  const panel=E('section');panel.id='raayaFinancialReports';panel.className='pill';panel.hidden=true;
  button.onclick=()=>{panel.hidden=!panel.hidden;panel.style.display=panel.hidden?'none':'block'};parent.append(button,panel);
  panel.append(E('h3','تقرير الإيرادات والمصاريف المسجلة'));
- const label=E('label','الشهر'),month=E('input');month.type='month';month.value=new Date().toISOString().slice(0,7);label.append(month);panel.append(label);
+ const localDay=(at=Date.now())=>{if(typeof at!=='number'||!Number.isFinite(at)||at<=0)return '';try{const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Hebron',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(at));const get=k=>parts.find(p=>p.type===k)?.value;return `${get('year')}-${get('month')}-${get('day')}`}catch{return ''}};
+ const validDay=d=>{if(typeof d!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(d))return false;const t=Date.parse(d+'T00:00:00Z');return Number.isFinite(t)&&new Date(t).toISOString().slice(0,10)===d};
+ const label=E('label','الشهر'),month=E('input');month.type='month';month.value=localDay().slice(0,7);label.append(month);panel.append(label);
  const expenseForm=E('form');expenseForm.style.display='grid';expenseForm.style.gap='8px';
  const expenseTitle=E('h4','تسجيل مصروف');expenseForm.append(expenseTitle);
  const makeField=(label,type,required=true)=>{const l=E('label',label),v=E('input');v.type=type;v.required=required;l.append(v);expenseForm.append(l);return v};
  const expenseDate=makeField('تاريخ المصروف','date'),expenseAmount=makeField('المبلغ بالشيكل','number'),expenseCategory=makeField('نوع المصروف','text');
  expenseAmount.min='0.01';expenseAmount.step='0.01';expenseCategory.maxLength=80;
  const expenseNotes=makeField('ملاحظات (اختياري)','text',false);expenseNotes.maxLength=300;
- expenseDate.value=new Date().toLocaleDateString('en-CA');
+ expenseDate.value=localDay();
  const expenseSave=E('button','حفظ المصروف');expenseSave.type='submit';expenseForm.append(expenseSave);
  panel.append(expenseForm);
  const results=E('div'),status=E('p');panel.append(status,results);
@@ -3213,38 +3593,43 @@ window.raayaOpenSecureBank=async function(button){
  const paid=r=>['مدفوعة','تم الدفع','paid','confirmed','تم التحويل'].includes(String(r.paymentStatus||r.status||'').trim().toLowerCase());
  const transferred=r=>['تم التحويل','transferred','paid'].includes(String(r.status||'').trim().toLowerCase());
  const salaryMonth=(r,key)=>String(r.month||key||'').slice(0,7);
+ const cashDay=(r,field)=>validDay(r[field])?{day:r[field],legacy:false}:r[field]==null?{day:localDay(r.paidAt??null),legacy:true}:{day:'',legacy:false};
  const money=n=>Number.isFinite(Number(n))&&Number(n)>=0?Number(n):0;
  function calculate(){
   results.replaceChildren();report=[];
   if(!uid||!admins.has(uid)){status.textContent='هذه التقارير للإدارة فقط';return}
   if(failed){status.textContent='تعذر قراءة البيانات المالية من Firebase؛ لا يمكن اعتماد الأرقام';return}
   if(!readyI||!readyS||!readyE){status.textContent='جاري تحميل البيانات…';return}
-  const m=month.value;let income=0,expense=0,operating=0,unpaid=0,untransferred=0;
+  const m=month.value;let income=0,expense=0,operating=0,unpaid=0,untransferred=0,legacy=0,unknown=0;
   for(const r of flatten(invoices)){
-   if(!r.issuedAt||new Date(r.issuedAt).toISOString().slice(0,7)!==m)continue;
    const a=money(r.amount);
-   if(paid(r)){income+=a;report.push(['إيراد مؤكد',r.number||r.orderId||'',a])}
-   else unpaid+=a;
+   if(paid(r)){
+    const d=cashDay(r,'paymentDate');if(!d.day){unknown++;continue;}if(d.day.slice(0,7)!==m)continue;
+    if(d.legacy)legacy++;income+=a;report.push(['إيراد مؤكد',r.number||r.orderId||'',a,d.day,d.legacy?'تاريخ التسجيل القديم':'تاريخ الاستلام المدخل']);
+   }else if(localDay(r.issuedAt??null).slice(0,7)===m)unpaid+=a;
   }
   for(const [worker,months] of Object.entries(salaries||{})){
    for(const [key,r] of Object.entries(months||{})){
-    if(!r||typeof r!=='object'||salaryMonth(r,key)!==m)continue;
+    if(!r||typeof r!=='object')continue;
     const a=money(r.amount);
-    if(transferred(r)){expense+=a;report.push(['راتب مسجل كمحوّل',worker,a])}
-    else untransferred+=a;
+    if(transferred(r)){
+     const d=cashDay(r,'transferDate');if(!d.day){unknown++;continue;}if(d.day.slice(0,7)!==m)continue;
+     if(d.legacy)legacy++;expense+=a;report.push(['راتب مسجل كمحوّل',worker+'/'+key,a,d.day,d.legacy?'تاريخ التسجيل القديم':'تاريخ التحويل المدخل']);
+    }else if(salaryMonth(r,key)===m)untransferred+=a;
    }
   }
   for(const [id,r] of Object.entries(expenses||{})){
-   if(!r||String(r.date||'').slice(0,7)!==m)continue;
-   const a=money(r.amount);operating+=a;report.push(['مصروف تشغيلي: '+String(r.category||''),id,a]);
+   if(!r||!validDay(r.date)||r.date.slice(0,7)!==m)continue;
+   const a=money(r.amount);operating+=a;report.push(['مصروف تشغيلي: '+String(r.category||''),id,a,r.date,'تاريخ المصروف']);
   }
-  for(const [k,v] of [['إيرادات فواتير مسجلة كمدفوعة',income],['رواتب مسجلة كمحوّلة',expense],['المصاريف التشغيلية المسجلة',operating],['الفرق بعد المصاريف المسجلة (ليس صافي الربح المحاسبي)',income-expense-operating],['فواتير غير مدفوعة',unpaid],['رواتب غير محوّلة',untransferred]])results.append(E('p',`${k}: ${v.toFixed(2)} شيكل`));
-  status.textContent='تقرير جزئي من الحالات المسجلة فقط. يشمل المصاريف التشغيلية المدخلة فقط، ولا يثبت التحصيل البنكي الفعلي. تُصنف الفواتير حسب شهر إصدارها، والرواتب حسب شهر استحقاقها.';
+  for(const [k,v] of [['إيرادات فواتير مسجلة كمدفوعة',income],['رواتب مسجلة كمحوّلة',expense],['المصاريف التشغيلية المسجلة',operating],['الفرق بعد المصاريف المسجلة (ليس صافي الربح المحاسبي)',income-expense-operating],['فواتير غير مدفوعة (حسب شهر الإصدار)',unpaid],['رواتب غير محوّلة (حسب شهر الاستحقاق)',untransferred]])results.append(E('p',`${k}: ${v.toFixed(2)} شيكل`));
+  status.textContent='تقرير التدفقات المسجلة حسب تاريخ الدفع والتحويل المدخل وتوقيت فلسطين. لا يثبت التحصيل البنكي ولا يمثل صافي الربح المحاسبي.'+(legacy?' تنبيه: '+legacy+' سجل قديم في هذا الشهر يعتمد تاريخ التسجيل لعدم توفر التاريخ الفعلي.':'')+(unknown?' تنبيه: '+unknown+' سجل مدفوع أو محوّل دون تاريخ صالح مستبعد من جميع الشهور، ويلزم مراجعته.':'');
+
  }
  month.onchange=calculate;
  csv.onclick=()=>{
-  if(!readyI||!readyS||!readyE||failed)return;
-  const rows=[['النوع','المرجع','المبلغ بالشيكل'],...report];
+  if(!uid||!admins.has(uid)||!readyI||!readyS||!readyE||failed)return;
+  const rows=[['النوع','المرجع','المبلغ بالشيكل','التاريخ','مصدر التاريخ'],...report];
   const content='\uFEFF'+rows.map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n');
   const a=document.createElement('a'),url=URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'}));
   a.href=url;a.download='raaya-financial-'+month.value+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -3253,13 +3638,14 @@ window.raayaOpenSecureBank=async function(button){
   ev.preventDefault();
   if(!uid||!admins.has(uid))return;
   const amount=Number(expenseAmount.value),date=expenseDate.value,category=expenseCategory.value.trim();
-  if(!Number.isFinite(amount)||amount<=0||!/^\d{4}-\d{2}-\d{2}$/.test(date)||!category){status.textContent='أدخل تاريخاً ومبلغاً موجباً ونوع المصروف';return}
+  if(!Number.isFinite(amount)||amount<=0||!validDay(date)||date>localDay()||!category){status.textContent='أدخل تاريخاً ومبلغاً موجباً ونوع المصروف';return}
   expenseSave.disabled=true;
   try{
-   await set(push(ref(db,'raayaOperatingExpenses')),{amount,date,category,notes:expenseNotes.value.trim(),createdAt:Date.now(),createdBy:uid,currency:'ILS'});
-   status.textContent='تم حفظ المصروف في Firebase';
-   try{await set(push(ref(db,'raayaAdminAudit')),{action:'expense_added',actorUid:uid,reference:category,at:serverTimestamp()})}catch{status.textContent+=' (تعذر تسجيل العملية في سجل الإدارة)'}
-   expenseForm.reset();expenseDate.value=new Date().toLocaleDateString('en-CA');
+   const actor=uid,expenseId=push(ref(db,'raayaOperatingExpenses')).key;
+   if(!expenseId||auth.currentUser?.uid!==actor)throw Error('تغيرت جلسة الإدارة');
+   await window.raayaAuditAtomic(db,auth,actor,{['raayaOperatingExpenses/'+expenseId]:{amount,date,category,notes:expenseNotes.value.trim(),createdAt:serverTimestamp(),createdBy:actor,currency:'ILS'}},'expense_added',expenseId);
+   status.textContent='تم حفظ المصروف وسجل إجراء الإدارة معاً في Firebase';
+   expenseForm.reset();expenseDate.value=localDay();
   }catch{status.textContent='تعذر حفظ المصروف: راجع قواعد Firebase'}
   finally{expenseSave.disabled=false}
  };
@@ -3290,21 +3676,23 @@ window.raayaOpenSecureBank=async function(button){
  panel.id='raayaAdminAuditPanel';btn.onclick=()=>panel.hidden=!panel.hidden;parent.append(btn,panel);
  panel.append(E('h3','سجل إجراءات الإدارة'));
  const search=E('input');search.placeholder='بحث باسم المدير أو المرجع أو العملية';
- const filter=E('select');for(const [v,t] of [['','كل الإجراءات'],['invoice_issued','إصدار فاتورة'],['expense_added','تسجيل مصروف']]){const o=E('option',t);o.value=v;filter.append(o)}
+ const labels={"invoice_issued": "إصدار فاتورة", "expense_added": "تسجيل مصروف", "request_approve": "قبول طلب رعاية", "request_reject": "رفض طلب رعاية", "request_edit": "تعديل طلب رعاية", "request_delete": "حذف طلب مكتمل", "request_assign": "تعيين موظف", "request_replace": "استبدال موظف", "request_hidden": "إخفاء طلب", "assignment_repaired": "إصلاح الإسناد", "visit_approved": "اعتماد زيارة", "visit_hours_synced": "مزامنة ساعات زيارة", "job_approved": "قبول توظيف", "job_rejected": "رفض توظيف", "hours_approved": "اعتماد ساعات", "hours_rejected": "رفض ساعات", "employee_disabled": "إنهاء عمل موظف", "employee_enabled": "إعادة تفعيل موظف", "rate_saved": "تحديد أجر الساعة", "salary_approved": "اعتماد راتب", "salary_paid": "تسجيل تحويل راتب", "replacement_rejected": "رفض استبدال", "care_report_reviewed": "مراجعة تقرير رعاية", "invoice_paid": "تأكيد استلام دفعة", "complaint_reviewed": "مراجعة شكوى", "company_bank_updated": "تعديل حساب الشركة", "leave_approved": "قبول إجازة", "leave_rejected": "رفض إجازة", "subscription_renew": "تجديد اشتراك", "subscription_stop": "إيقاف اشتراك", "subscription_resume": "إعادة تفعيل اشتراك", "subscription_delete": "حذف اشتراك", "subscription_edit": "تعديل اشتراك", "subscription_create": "إنشاء اشتراك"};const filter=E('select');for(const [v,t] of [['','كل الإجراءات'],...Object.entries(labels)]){const o=E('option',t);o.value=v;filter.append(o)}
  const date=E('input');date.type='date';
  const exportBtn=E('button','تصدير السجل CSV');exportBtn.type='button';
  const msg=E('p'),list=E('div');panel.append(search,filter,date,exportBtn,msg,list);
  let uid=null,stop=()=>{},records=[];
- function selected(){return records.filter(r=>(!filter.value||r.action===filter.value)&&(!date.value||new Date(r.at||0).toISOString().slice(0,10)===date.value)&&(!search.value||[r.actorUid,r.reference,r.action,r.details].join(' ').toLowerCase().includes(search.value.toLowerCase())))}
+ const localDate=at=>{if(!Number.isFinite(at)||at<=0)return '';const p=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Hebron',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(at));return ['year','month','day'].map(k=>p.find(x=>x.type===k)?.value).join('-')};
+ const actorName=r=>r.actorName||records.find(x=>x.actorUid===r.actorUid&&x.actorName)?.actorName||'الاسم غير متاح — '+(r.actorUid||'غير محدد');
+ function selected(){return records.filter(r=>(!filter.value||r.action===filter.value)&&(!date.value||localDate(r.at)===date.value)&&(!search.value||[actorName(r),r.actorUid,r.reference,r.action,labels[r.action]].join(' ').toLowerCase().includes(search.value.toLowerCase())))}
  function render(){
   list.replaceChildren();const items=selected().slice(0,500);
   if(!items.length)list.append(E('p','لا توجد إجراءات مطابقة'));
-  for(const r of items){const d=E('p');d.textContent=`${new Date(r.at||0).toLocaleString('ar-PS')} | ${r.action||'إجراء'} | المدير: ${r.actorUid||'غير محدد'} | المرجع: ${r.reference||'—'}`;list.append(d)}
+  for(const r of items){const d=E('p');d.textContent=`${new Date(r.at||0).toLocaleString('ar-PS',{timeZone:'Asia/Hebron'})} | ${labels[r.action]||r.action||'إجراء'} | المدير: ${actorName(r)} | المرجع: ${r.reference||'—'}`;list.append(d)}
  }
  search.oninput=filter.onchange=date.onchange=render;
  exportBtn.onclick=()=>{
-  const rows=[['التاريخ','العملية','معرف المدير','المرجع'],...selected().map(r=>[new Date(r.at||0).toISOString(),r.action,r.actorUid,r.reference])];
-  const csv='\uFEFF'+rows.map(row=>row.map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
+  const rows=[['التاريخ والوقت','العملية','اسم المدير','معرف المدير','المرجع'],...selected().map(r=>[new Date(r.at||0).toLocaleString('ar-PS',{timeZone:'Asia/Hebron'}),labels[r.action]||r.action,actorName(r),r.actorUid,r.reference])];
+  const csv='\uFEFF'+rows.map(row=>row.map(v=>{let x=String(v??'');if(/^[=+@\-\t\r]/.test(x))x="'"+x;return '"'+x.replace(/"/g,'""')+'"'}).join(',')).join('\r\n');
   const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'})),a=E('a');a.href=url;a.download='raaya-admin-audit.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
  };
  onAuthStateChanged(auth,user=>{
@@ -3391,7 +3779,7 @@ window.raayaOpenSecureBank=async function(button){
   const exit=admin.querySelector('.top button[data-k="exit"]');if(exit){exit.hidden=!!active;exit.style.display=active?'none':'';exit.onclick=()=>window.raayaRoleExit();}
   for(const node of admin.querySelectorAll('[data-final-admin-slot] > button.secondary'))node.hidden=false;
  }
- window.raayaAdminOpen=function(key){active=slots[key]?key:null;reconcile();if(['requests','hours','jobs'].includes(active))window.raayaApplySharedFilters?.();window.scrollTo(0,0);};
+ window.raayaAdminOpen=function(key){active=slots[key]?key:null;reconcile();if(['requests','hours','jobs'].includes(active))window.raayaApplySharedFilters?.();if(active==='visits')window.raayaRenderCloudEmployeeRecords?.();if(active==='tracking')window.raayaRenderAdminVisitTracking?.();window.scrollTo(0,0);};
  menu.addEventListener('click',event=>{const b=event.target.closest('[data-final-admin-key]');if(!b)return;event.preventDefault();event.stopImmediatePropagation();window.raayaAdminOpen(b.dataset.finalAdminKey)},true);
  // New Firebase panels may be inserted asynchronously. Avoid recursive mutation loops.
  let pending=false;const observer=new MutationObserver(records=>{if(pending||!records.some(r=>r.addedNodes.length))return;pending=true;queueMicrotask(()=>{pending=false;reconcile()})});observer.observe(admin,{childList:true,subtree:true});
@@ -3436,4 +3824,13 @@ window.raayaOpenSecureBank=async function(button){
 window.myRequests=function(){show('myrequests');const host=document.getElementById('requestList');if(window.raayaRenderOwnerRequests){window.raayaRenderOwnerRequests();return;}host.textContent='جاري تحميل طلباتك…';};
 })();</script><style id="raaya-cloud-only-actions">#raayaSalaries,#raayaPayrollAdmin,#raayaPayrollStaff,#raayaMySalary,#raayaPayments,#raayaEmployeeManagement > button[data-worker],#raayaEmployeeManagement .pill:has(button[data-worker]),#raayaBell,#raayaNoticePanel{display:none!important}</style>
 <script id="raaya-cloud-only-guards">(()=>{const stop=()=>alert('هذه العملية المحلية غير معتمدة. استخدم القسم المرتبط بـ Firebase.');for(const name of ['raayaSaveRate','raayaSetRate','raayaApproveSalary','raayaPaySalary','raayaSettle','raayaEndEmployment','raayaRestoreEmployment','raayaRequestReplacement','raayaApproveReplacement','raayaDeclineReplacement','raayaRate','raayaVisitAction','raayaConfirm','approveRequest','rejectCareRequest','assignWorker','editCareRequest','deleteCompletedCareRequest','updateHour','updateJob'])window[name]=stop;window.raayaTrackChanges=()=>{};})();</script>
+<script id="raaya-audit-write-helper">(()=>{
+ const ids=new Set(['FZbVofv8lFWtjSXPDsIRngYmK8H3','I2m6vtkc0VX3xs3OWhbZ4vMg7SE3']);
+ const names=new Set(['علي سليمان','سمر النتشة']);const known=new Map();
+ window.raayaAuditBindName=(uid,name)=>{if(ids.has(uid)&&names.has(name)){known.set(uid,name);try{sessionStorage.setItem('raayaAuditName:'+uid,name)}catch{}}};
+ function entry(auth,actor,action,reference){if(!ids.has(actor)||auth.currentUser?.uid!==actor)throw Error('تغير حساب الإدارة');const r={action,actorUid:actor,reference:String(reference).slice(0,250),at:{'.sv':'timestamp'}};let name=known.get(actor);try{name=name||sessionStorage.getItem('raayaAuditName:'+actor)}catch{}if(names.has(name))r.actorName=name;return r;}
+ const sdk=()=>import('https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js');
+ window.raayaAuditAtomic=async(db,auth,actor,changes,action,reference)=>{const {ref,push,update}=await sdk();const record=entry(auth,actor,action,reference);const key=push(ref(db,'raayaAdminAudit')).key;await update(ref(db),{...changes,['raayaAdminAudit/'+key]:record});};
+ window.raayaAuditAfter=async(db,auth,actor,action,reference)=>{try{const {ref,push,set}=await sdk();const record=entry(auth,actor,action,reference);await set(push(ref(db,'raayaAdminAudit')),record);return true;}catch(e){alert('تم حفظ العملية الأساسية لكن تعذر تسجيلها في سجل الإدارة. لا تكرر العملية؛ راجع الاتصال والقواعد.');return false;}};
+})();</script>
 </body></html>
