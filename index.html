@@ -170,17 +170,22 @@ body:has(#login:not(.hide)) #raayaSamarCredit {display:none}
  if(!name||!phone)return alert('الاسم والهاتف مطلوبان');
  const btn=document.querySelector('#applicant button[onclick="submitJob()"]');
  const notice=document.getElementById('jobNotice');
+ if(!btn||btn.disabled||btn.dataset.sending==='1')return;
+ const field=document.getElementById('raayaEnrollPass');
+ const password=field?.value||'';
+ if(password.length<8){notice.textContent='أدخل كلمة مرور من 8 أحرف على الأقل في خانة إنشاء حساب الموظف.';field?.focus();return;}
+ btn.dataset.sending='1';
  const item={id:Date.now(),name,phone,city:document.getElementById('jobCity').value,gender:document.getElementById('jobGender').value,experience:document.getElementById('jobExperience').value,status:'قيد المراجعة'};
  if(btn)btn.disabled=true;
  notice.textContent='جاري إرسال الطلب والتحقق من حفظه…';
  try{
   await window.raayaWaitForCloud();
-  await window.raayaCloudSaveJob(item);
+  await window.raayaCloudSaveJob(item,password);
   notice.textContent='تم حفظ طلب التوظيف في Firebase. تابع حالة التفعيل داخل التطبيق.';
  }catch(e){
   notice.textContent='لم يتم تأكيد إرسال الطلب: '+(e.code||e.message||'تحقق من الاتصال');
   console.error('RAAYA job submission:',e);
- }finally{if(btn)btn.disabled=false;}
+ }finally{if(field)field.value='';delete btn.dataset.sending;btn.disabled=false;}
 }
 function adminLogin(){alert('لوحة الإدارة معاينة تجريبية غير محمية. لا تستخدم بيانات حقيقية.');show('admin')};let raayaCurrentScreen='login',raayaPreviousScreens=[];function raayaBack(fallback){const target=raayaPreviousScreens.pop()||fallback||'client';raayaShowWithoutHistory=true;show(target)}let raayaShowWithoutHistory=false;function show(id){if(id==='login'){raayaPreviousScreens.length=0;raayaCurrentScreen='login';}if(id!=='login')document.body.classList.add('raaya-app-open');if(!raayaShowWithoutHistory&&id!==raayaCurrentScreen)raayaPreviousScreens.push(raayaCurrentScreen);raayaShowWithoutHistory=false;raayaCurrentScreen=id;if(id==='account'){document.getElementById('accountPerson').textContent=person;}if(id==='admin'&&!isDemoAdmin())return show('login');document.getElementById('bottomNav').style.display=(person && id==='client')?'flex':'none';document.querySelectorAll('main > section').forEach(s=>s.classList.add('hide'));document.getElementById(id).classList.remove('hide');if(id==='admin')adminView();if(id==='login'){requestAnimationFrame(()=>{const field=document.getElementById('loginName');if(field&&!field.disabled){field.readOnly=false;field.removeAttribute('inert');}})}window.scrollTo(0,0)}function isDemoAdmin(){return person.normalize('NFKC').replace(/[\u064B-\u065F\u0670\u0640]/g,'').replace(/\s+/g,' ').trim().replace(/^ادارة /,'إدارة ')==='إدارة رايا كير'}
 function openAccount(){document.getElementById('accountPerson').textContent=person;const b=document.getElementById('adminAccountButton');if(b)b.classList.toggle('hide',!isDemoAdmin());show('account')}function setLang(l){const credit=document.getElementById('raayaSamarCredit');if(credit)credit.textContent=({ar:'بإدارة سمر النتشة',en:'Managed by Samar Al-Natsheh',he:'בניהולה של סמר אל-נטשה'})[l]||'بإدارة سمر النتشة';lang=l;document.querySelector('#gender option[value=male]').textContent=({ar:'ذكر',en:'Male',he:'זכר'})[l];document.querySelector('#gender option[value=female]').textContent=({ar:'أنثى',en:'Female',he:'נקבה'})[l];document.documentElement.lang=l;document.documentElement.dir=l==='en'?'ltr':'rtl';document.querySelectorAll('[data-k]').forEach(el=>{const k=el.dataset.k;if(l==='ar')return el.textContent=arWords[k]||el.textContent;el.textContent=words[l][k]||arWords[k]||el.textContent});document.getElementById('tag').textContent=l==='ar'?'رعاية واهتمام وطمأنينة':l==='en'?'Care, attention and peace of mind':'טיפול, תשומת לב ושקט נפשי';drawServices();document.getElementById('serviceTitle').textContent=names[l][service]}const arWords={};document.querySelectorAll('[data-k]').forEach(e=>arWords[e.dataset.k]=e.textContent);function login(r){role=r;if(r==='client')show('client');else if(r==='staff'){document.getElementById('staffName').textContent=person;show('staff');staffView()}else if(r==='applicant'){document.getElementById('jobName').value=person;document.getElementById('jobPhone').value=document.getElementById('loginPhone').value;show('applicant')}else show('admin')}
@@ -411,30 +416,7 @@ renderSalary();
 .raaya-admin-panel-head{margin:12px 0}
 </style>
 <script>
-/* Follow-up status for job applicants; local demo, not server sync. */
-(function(){
-const key='raaya_nov7_clean_trial_20261107_jobs';
-function render(){
- const el=document.getElementById('raayaJobStatus');if(!el)return;
- let jobs=[];try{jobs=JSON.parse(localStorage.getItem(key)||'[]')}catch(e){}
- const name=(document.getElementById('loginName')?.value||'').trim();
- const phone=(document.getElementById('loginPhone')?.value||'').trim();
- const matches=jobs.filter(j=>(phone&&j.phone===phone)||(name&&j.name===name));
- const last=matches[matches.length-1];
- el.textContent=last?'حالة طلب التوظيف: '+(last.status||'قيد المراجعة')+' — '+last.name:'لا يوجد طلب توظيف محفوظ لهذا الحساب بعد.';
- const submit=document.querySelector('#job button[onclick*="submitJob"]');
- if(submit){submit.disabled=!!last&&last.status==='مقبول';submit.title=submit.disabled?'تم قبول طلبك بالفعل':'';}
-}
-const target=document.getElementById('jobNotice');
-if(target){const box=document.createElement('p');box.id='raayaJobStatus';box.className='pill';target.after(box)}
-const oldShow=window.show;
-window.show=function(id){const out=oldShow.apply(this,arguments);if(id==='applicant'||id==='job'||id==='jobs'||id==='work'||id==='jobform')render();return out};
-const oldSubmit=window.submitJob;
-window.submitJob=function(){const result=oldSubmit.apply(this,arguments);render();return result};
-const oldEnter=window.enter;
-window.enter=function(){const out=oldEnter.apply(this,arguments);render();return out};
-render();
-})();
+/* Applicant status is provided by the authenticated Firebase activation panel. */
 </script><style>
 .raaya-bell{position:fixed;top:12px;left:12px;z-index:99;width:auto!important;padding:9px 12px!important;border-radius:22px!important;background:#1468a8;color:white}.raaya-notice-panel{position:fixed;top:60px;left:12px;z-index:99;background:white;color:#17324b;border:1px solid #aac4d9;border-radius:12px;box-shadow:0 4px 20px #0003;width:min(340px,90vw);max-height:55vh;overflow:auto;padding:12px}.raaya-notice-panel[hidden],.raaya-bell[hidden]{display:none!important}.raaya-mini{padding:7px;margin:5px 0;border:1px solid #d5e3ec;border-radius:8px}.raaya-actions button{width:auto!important;margin:4px;padding:8px!important}.raaya-stars{display:flex;gap:6px;justify-content:flex-start;direction:ltr}.raaya-stars label{cursor:pointer}.raaya-stars input{width:auto!important}
 </style><button aria-label="الإشعارات" class="raaya-bell" hidden="" id="raayaBell" onclick="raayaToggleNotices()">🔔 <span id="raayaNoticeCount">0</span></button><div class="raaya-notice-panel" hidden="" id="raayaNoticePanel"></div>
@@ -1583,8 +1565,8 @@ try {
     throw Error('لم يتم تأكيد حفظ الطلب في Firebase');
   return true;
  };
- window.raayaCloudSaveJob=async(item)=>{
-  const field=elem('raayaEnrollPass');let u,n;try{({u,n}=await phoneSession(item.phone,field.value,true));}finally{field.value='';}
+ window.raayaCloudSaveJob=async(item,password)=>{
+  const {u,n}=await phoneSession(item.phone,password,true);
   const id='activation',target=ref(db,'raayaShared/jobs/'+u.uid+'/'+id);
   if((await get(target)).exists())throw Error('طلب التوظيف موجود بالفعل؛ تابع حالته داخل التطبيق');
   const record={id,ownerUid:u.uid,sourceId:id,name:String(item.name||'').trim().slice(0,120),phone:'0'+n,city:String(item.city||'').slice(0,80),gender:String(item.gender||'').slice(0,20),experience:String(item.experience||'').slice(0,2000),activationMode:'phone_password',status:'قيد المراجعة',createdAt:Date.now()};
